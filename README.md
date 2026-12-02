@@ -8,7 +8,7 @@
 ![GitHub Releases](https://img.shields.io/github/v/release/harry7557558/spirula-studio)&nbsp;
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue)
 
-[**Download**](https://github.com/migero/spirula-studio/releases/) &#8226;
+[**Download**](https://github.com/harry7557558/spirula-studio/releases/) &#8226;
 [**Build from Source**](#build-from-source) &#8226;
 [**Gallery**](#gallery) &#8226;
 [**Web Viewer**](https://harry7557558.github.io/spirula-studio/viewer/)
@@ -44,7 +44,7 @@ Spirula Studio trains 3D Gaussian Splatting models &ndash; from raw photo/video 
 ## What this fork adds
 
 This fork tracks [harry7557558/spirula-studio](https://github.com/harry7557558/spirula-studio)
-(the merge base is `8949092e`, 2026.11.12) and adds a GoPro 360 capture and person-masking
+(the merge base is `da860c6d`, 2026.12.02) and adds a GoPro 360 capture and person-masking
 workflow on top of it. Everything below is in addition to upstream's features; nothing
 upstream is removed.
 
@@ -80,7 +80,9 @@ upstream is removed.
 Details: [docs/datasets.md](docs/datasets.md) (GoPro/360 capture, ray space) and
 [docs/notes/imu-gps-for-sfm.md](docs/notes/imu-gps-for-sfm.md).
 
-## News
+<!-- ## News
+
+# TODO: keep it up to date
 
 - **September 23, 2026: Editing and rendering features** &ndash; Editing features for 3DGS models, sparse reconstructions, meshes, and masks have been added, along with support for exporting image and video renders.
 
@@ -90,12 +92,12 @@ Details: [docs/datasets.md](docs/datasets.md) (GoPro/360 capture, ray space) and
 
 - **August 14, 2026: macOS support** &ndash; Support for training on macOS/Apple Silicon has been validated. The app can now be downloaded from [Releases page](https://github.com/harry7557558/spirula-studio/releases/).
 
-- **August 8, 2026: Multilingual support** &ndash; Multilingual support has been added, available to both GUI and CLI. Supported languages: English, 日本語, 简体中文, 繁體中文, 한국어, Deutsch, Français, Español, Português, Italiano, Nederlands, Русский, Türkçe.
+- **August 8, 2026: Multilingual support** &ndash; Multilingual support has been added, available to both GUI and CLI. Supported languages: English, 日本語, 简体中文, 繁體中文, 한국어, Deutsch, Français, Español, Português, Italiano, Nederlands, Русский, Türkçe. -->
 
 
 ## Download
 
-Binaries for Windows, Linux, and macOS can be downloaded from [Releases page](https://github.com/migero/spirula-studio/releases/). Simply select the one for your platform, download and unzip, and double click to open the GUI.
+Binaries for Windows, Linux, and macOS can be downloaded from [Releases page](https://github.com/harry7557558/spirula-studio/releases/). Simply select the one for your platform, download and unzip, and double click to open the GUI.
 
 If you are training on remote/cloud GPUs, you may use the CLI &ndash; Run `spirula --help` for details. By default, `spirula train` command will serve a viewer on an HTTP port, one you can forward over ssh and view training progress in your web browser.
 
@@ -109,7 +111,7 @@ To build from source, Spirula Studio provides two backends:
 
 - **CUDA:** Legacy option for CUDA-capable NVIDIA GPUs.
 
-Both provide the same training and meshing functionality. CUDA backend may be faster or slower than Vulkan depending on GPU driver, with difference generally within a few percents. Vulkan backend can be slightly more VRAM efficient in some cases.
+Both provide the same training and meshing functionality. CUDA backend may be faster or slower than Vulkan depending on GPU driver. Vulkan backend can be slightly more VRAM efficient in some cases.
 
 | Backend | GPU/Vendor Support | Platform Support | Dependencies | Additional Features |
 |--------|--------|--------|--------|--------|
@@ -200,6 +202,8 @@ bash build_develop.bash -DSS_BACKEND=cuda
 If it builds successfully, you get `build_cuda/spirula` binary.
 
 </details>
+
+If a compiler warning stops the build, pass `-DSS_WARNINGS_AS_ERRORS=OFF` to the `build_develop` command, and consider reporting the warning.
 
 ## Gallery
 

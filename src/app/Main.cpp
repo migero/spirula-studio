@@ -10,11 +10,16 @@
 #include "app/AppPaths.h"
 #include "app/CrashLog.h"
 #include "app/Tools.h"
-#include "checkpoint/BackgroundExport.h"
+#include "app/VulkanLayers.h"
+#include "core/LicenseTexts.h"
 #include "i18n/Locale.h"
 #include "i18n/catalog/Cli.h"
-#include "i18n/catalog/BackgroundExport.h"
 #include "i18n/catalog/Dense.h"
+#include "i18n/catalog/Log.h"
+#ifdef SS_TOOL_TRAIN
+#include "checkpoint/BackgroundExport.h"
+#include "i18n/catalog/BackgroundExport.h"
+#endif
 #ifdef SS_HAVE_LPIPS
 #include "app/EvalLpips.h"
 #endif
@@ -45,6 +50,7 @@
 namespace {
 
 namespace cmsg = spirula::i18n::msg::cli;
+namespace lmsg = spirula::i18n::msg::log;
 
 #ifdef _WIN32
 UINT g_console_cp = 0;
@@ -75,6 +81,7 @@ const std::vector<Tool>& tools() {
     static const std::vector<Tool> kTools = {
 #ifdef SS_TOOL_GUI
         {app::kToolGui, &cmsg::tool_gui, spirula_gui_main},
+        {app::kToolRender, &cmsg::tool_render, spirula_render_main},
 #endif
 #ifdef SS_TOOL_SFM
         {app::kToolSfm, &cmsg::tool_sfm, spirula_sfm_main},
@@ -145,13 +152,23 @@ void print_usage() {
                 cmsg::usage_open_target.get());
 #endif
     std::printf("  spirula <command> [options]\n\n");
+    std::printf("  spirula --licenses             %s\n\n", cmsg::usage_licenses.get());
     std::printf("%s\n", cmsg::usage_commands.get());
     for (const Tool& t : tools())
         std::printf("  %-10s %s\n", t.name, t.summary->get());
+#ifdef SS_TOOL_TRAIN
     std::printf("  %-10s %s\n", "export-bg", spirula::i18n::msg::background_export::summary.get());
+#endif
     std::printf("\n%s\n", cmsg::usage_per_command_help.get());
     std::printf("\n%s\n\n%s", cmsg::usage_lang.get(),
                 spirula::i18n::language_list().c_str());
+}
+
+// A tool says so on stderr; the window puts it in its log (GuiApp).
+void print_layers_turned_off() {
+    for (const std::string& product : app::vulkan_layers_turned_off())
+        std::fprintf(stderr, "%s\n",
+                     spirula::i18n::format(lmsg::vk_layer_turned_off, {product}).c_str());
 }
 
 // The inference device must go before static destructors run: a validation
@@ -172,24 +189,8 @@ int main(int argc, char** argv) {
     // Metal device opens; children inherit it, and a value already set is kept.
     setenv("AGX_RELAX_CDM_CTXSTORE_TIMEOUT", "1", 0);
 #endif
-    // Stop FULL buffering of stdout whenever it is NOT a terminal. Every tool
-    // here is routinely run as a CHILD PROCESS with its output piped to a live
-    // log -- the GUI does it for reconstruction, masking and meshing -- and the
-    // C runtime's default for a pipe is full buffering, which holds 4 KB of
-    // progress back until the buffer fills or the process exits. A run that
-    // prints one line a minute then appears to print nothing at all for the
-    // first hour, which is exactly the failure it looks like.
-    //
-    // The two runtimes need different modes for the same result, and the
-    // Windows one is unforgiving about both halves:
-    //   * its CRT has no line buffering at all -- `_IOLBF` is documented to be
-    //     treated as `_IOFBF` -- so asking for it would leave the stall in
-    //     place;
-    //   * and it rejects a zero size for the buffered modes, through an
-    //     invalid-parameter handler that is `__fastfail`. The process then dies
-    //     at this line with status 0xC0000409 and NOTHING on either stream --
-    //     which reads, from the parent, as a tool that failed instantly for no
-    //     reason. Only `_IONBF` is allowed a zero size there.
+    // Pipes feed the GUI's live log. Windows has no line buffering, and only
+    // _IONBF accepts a zero buffer size without aborting in its CRT.
     if (!isatty(fileno(stdout))) {
 #ifdef _WIN32
         std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -201,13 +202,16 @@ int main(int argc, char** argv) {
     use_utf8_console();
 #endif
 
-    // --lang is handled here and removed from argv, so no tool's own parser
-    // has to know about it. The chain that decides the language is in
-    // src/i18n/Locale.h; the GUI re-runs it once it has read its settings
-    // file, which is a step below --lang and the environment.
     const char* lang = spirula::i18n::take_lang_arg(&argc, argv);
     spirula::i18n::init(lang, nullptr);
     spirula::i18n::set_terminal_output(true);
+
+    if (argc == 2 && std::strcmp(argv[1], "--licenses") == 0) {
+        std::printf("AprilTag\n\n%s\nArUco (OpenCV)\nCopyright 2025 OpenCV\n\n%s",
+                    spirula::license::kAprilTagBsd,
+                    spirula::license::kAprilTagOpenCvApache);
+        return std::fflush(stdout) == 0 ? 0 : 1;
+    }
 
 #ifdef SS_TOOL_SAM
     // --accept-license, anywhere in argv and for every command: how a terminal
@@ -227,17 +231,19 @@ int main(int argc, char** argv) {
     spirula::install_eval_lpips();
 #endif
 
+    // Before anything opens Vulkan, and before the crash log so that even its
+    // SS_CRASH_TEST report names the layers.
+    app::prepare_vulkan_layers();
+
     // Every tool, not only the window: the GUI runs reconstruction, masking
     // and meshing as child processes, and a child that dies of a fault leaves
     // its parent an exit status and nothing else.
     app::install_crash_log(app::config_dir());
 
-    // An explicit subcommand wins over the argv[0] hint, so a binary that was
-    // renamed or symlinked still answers to every tool it holds. No subcommand
-    // name collides with an argument any of them takes, so `spirula-sfm auto`
-    // falls through to the name check below and reaches the SfM tool.
+    // Explicit subcommands take precedence over the argv[0] alias.
     if (argc > 1) {
         if (const Tool* t = find_tool(argv[1])) {
+            print_layers_turned_off();
             // The tool sees "spirula sfm" as its program name, so its own usage
             // text prints a command line that can be pasted back.
             std::string prog = std::string(argv[0] ? argv[0] : "spirula") + " " + t->name;
@@ -253,12 +259,14 @@ int main(int argc, char** argv) {
     // Named as a tool: hand it everything, --help and --version included, so a
     // spirula-sfm symlink behaves exactly as the separate executable did.
     if (const Tool* t = tool_from_argv0(argc > 0 ? argv[0] : nullptr)) {
+        print_layers_turned_off();
         app::set_crash_note(t->name);
         return finish_tool(t->run(argc, argv));
     }
 
     if (argc > 1) {
         const std::string a = argv[1];
+#ifdef SS_TOOL_TRAIN
         if (a == "export-bg" || a == "export_bg") {
             namespace bgmsg = spirula::i18n::msg::background_export;
             using spirula::i18n::format;
@@ -270,7 +278,7 @@ int main(int argc, char** argv) {
             }
             std::filesystem::path ckpt_dir = argv[2];
             std::filesystem::path out_path = argc > 3 ? std::filesystem::path(argv[3])
-                : (ckpt_dir.filename() == "state.tar" ? ckpt_dir.parent_path() : ckpt_dir) / "background.webp";
+                : (ckpt_dir.extension() == ".tar" ? ckpt_dir.parent_path() : ckpt_dir) / "background.webp";
             if (ckpt::export_background_from_checkpoint(ckpt_dir, out_path)) {
                 std::printf("%s\n", format(bgmsg::saved, {out_path.string()}).c_str());
                 return 0;
@@ -278,6 +286,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "%s\n", format(bgmsg::failed, {ckpt_dir.string(), out_path.string()}).c_str());
             return 1;
         }
+#endif
         if (a == "help" || a == "--help" || a == "-h") {
             print_usage();
             return 0;

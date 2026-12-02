@@ -19,11 +19,6 @@ static void check(bool ok, const std::string& what) {
     }
 }
 
-static double angleDeg(const Vec3& a, const Vec3& b) {
-    const double d = a.dot(b) / (a.norm() * b.norm());
-    return std::acos(std::max(-1.0, std::min(1.0, d))) * 180.0 / M_PI;
-}
-
 int cmdSunTest(int, char**) {
     // ---- the ephemeris: NOAA's published algorithm, four places and hours ---
     {

@@ -218,8 +218,10 @@ public:
     // cloud can follow. `first` is the index of the first row affected, and
     // `rgb` is three bytes per row when the rows carried a colour.
     virtual void rows_appended(int layer, int64_t first, int64_t count,
-                               const uint8_t* rgb) {}
-    virtual void rows_dropped(int layer, int64_t count) {}
+                               const uint8_t* rgb) {
+        (void)layer, (void)first, (void)count, (void)rgb;
+    }
+    virtual void rows_dropped(int layer, int64_t count) { (void)layer, (void)count; }
     // How many rows have been appended to `layer` since it was loaded, so a
     // subclass that keeps its own copy of the cloud knows where they start.
     int64_t appended_on(int layer) const;

@@ -81,6 +81,7 @@ void SegmentPanel::open(const PreviewSource& src, const MaskModelFiles& model,
     _folder_idx = std::max(_src.lens, 0);
     _frame_idx = 0;
     _target_frame = std::move(initial);
+    _camera_request.reset();
     _frame_dirty = true;
     _needs_run = true;
     _border = app::BorderDetect{};
@@ -263,9 +264,7 @@ void SegmentPanel::destroy_gl() {
 app::FrameMask SegmentPanel::resolved(const app::FrameStencil& s) const {
     const app::CameraStencil& cs = s.for_camera(shown_camera());
     app::FrameMask fm = cs.mask;
-    if (cs.detect_border && _border.found) {
-        fm.shapes.insert(fm.shapes.begin(), app::shrink_border(_border.shape, cs.shrink));
-    }
+    if (cs.detect_border && _border.found) fm.border = app::shrink_border(_border.shape, cs.shrink);
     return fm;
 }
 
@@ -549,6 +548,7 @@ void SegmentPanel::start_job(const MaskSettings& s,
             const bool wants_model =
                 subject || !prompt.empty() || !clicks.empty() || !feature.empty();
 #ifndef SS_BUILD_SAM
+            (void)stencil_keeps;
             stencil_only();
             if (wants_model)
                 set_error(spirula::i18n::msg::log::err_no_builtin_segmentation.get());
@@ -707,11 +707,12 @@ void SegmentPanel::upload_stencil(const app::FrameMask& stencil, const float win
                                   int h) {
     char view[96];
     std::snprintf(view, sizeof view, "|%g,%g,%g,%g|%dx%d", win[0], win[1], win[2], win[3], w, h);
-    const std::string key = app::format_mask_shapes(stencil.shapes) + view;
+    std::string key = app::format_mask_shapes(stencil.shapes) + view;
+    if (stencil.border) key += app::format_mask_shapes({*stencil.border});
     if (key == _stencil_key) return;
     _stencil_key = key;
-    // The GUI never sets FrameMask::image, so the shapes are the whole overlay.
-    if (stencil.shapes.empty()) {
+    // The GUI never sets FrameMask::image, so shapes and border are the overlay.
+    if (stencil.empty()) {
         if (_stencil_tex) {
             glDeleteTextures(1, &_stencil_tex);
             _stencil_tex = 0;
@@ -721,6 +722,7 @@ void SegmentPanel::upload_stencil(const app::FrameMask& stencil, const float win
     app::FrameMask part;
     for (const app::MaskShape& s : stencil.shapes)
         part.shapes.push_back(stencil_crop(s, win[0], win[1], win[2], win[3]));
+    if (stencil.border) part.border = stencil_crop(*stencil.border, win[0], win[1], win[2], win[3]);
     std::vector<uint8_t> px;
     std::string err;
     if (!app::rasterize_frame_mask(part, w, h, px, err)) return;
@@ -1261,7 +1263,7 @@ bool SegmentPanel::pen_on_shape(app::FrameStencil& stencil, app::MaskShape& s, f
 // ---------------------------------------------------------------------------
 
 bool SegmentPanel::stroke_removes(bool ctrl) const {
-    return !(_subtract != (_draw == DrawTool::Eraser) != ctrl);
+    return !((_subtract != (_draw == DrawTool::Eraser)) != ctrl);
 }
 
 void SegmentPanel::change_shapes(app::FrameStencil& stencil, bool& edited) {
@@ -1439,20 +1441,34 @@ void SegmentPanel::start_editing(app::FrameStencil& s, const StencilPreset& set)
     _save_name = set.name;
 }
 
-void SegmentPanel::show_camera(const std::string& camera) {
+bool SegmentPanel::show_camera(const std::string& camera) {
+    if (std::find(_cameras.begin(), _cameras.end(), camera) == _cameras.end()) return false;
+    if (shown_camera() == camera) return true;
     if (_src.is_video) {
         const auto it = std::find(_folders.begin(), _folders.end(), camera);
-        if (it == _folders.end()) return;
+        if (it == _folders.end()) return false;
         _folder_idx = (int)(it - _folders.begin());
     } else {
+        std::string sub = camera;
+        if (_src.look.packed_lenses >= 2) {
+            for (size_t i = 0; i < _folders.size(); i++) {
+                const std::string& lens = _folders[i];
+                if (camera == lens || camera.compare(0, lens.size() + 1, lens + "/") == 0) {
+                    _folder_idx = (int)i;
+                    sub = camera == lens ? std::string() : camera.substr(lens.size() + 1);
+                    break;
+                }
+            }
+        }
         const auto it = std::find_if(_frames.begin(), _frames.end(), [&](const PreviewFrame& f) {
-            return file_camera(f.path) == camera;
+            return camera_of(f.path) == sub;
         });
-        if (it == _frames.end()) return;
+        if (it == _frames.end()) return false;
         _frame_idx = (int)(it - _frames.begin());
     }
     _frame_dirty = true;
     _needs_run = true;
+    return true;
 }
 
 void SegmentPanel::draw_saved_areas(app::FrameStencil& s) {
@@ -1539,7 +1555,7 @@ void SegmentPanel::draw_saved_areas(app::FrameStencil& s) {
     }
     if (!_saved_msg.empty()) {
         if (_saved_msg_err)
-            ui::TextColoredWrappedRaw(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), _saved_msg);
+            ui::TextColoredWrappedRaw(kErr, _saved_msg);
         else
             ui::TextColoredWrappedRaw(ImGui::GetStyle().Colors[ImGuiCol_TextDisabled], _saved_msg);
     }
@@ -1601,7 +1617,7 @@ void SegmentPanel::draw_stencil(app::FrameStencil& s, bool& edited) {
         if (_detecting.load())
             ui::TextDisabled(dmsg::stencil_looking);
         else if (_detect_asked && !_border.found)
-            ui::TextColoredWrapped(ImVec4(0.95f, 0.75f, 0.30f, 1.0f),
+            ui::TextColoredWrapped(kWarn,
                                    dmsg::stencil_border_none);
         if (!_detecting.load() && !_listing.load() &&
             ui::SmallButton(dmsg::stencil_look_again))
@@ -1720,10 +1736,14 @@ void SegmentPanel::draw(MaskSettings& settings, app::FrameStencil& stencil) {
             }
         }
     }
+    if (_camera_request && !_listing.load()) {
+        if (show_camera(*_camera_request) && _cameras.size() > 1 && !stencil.per_camera())
+            set_per_camera(stencil, true);
+        _camera_request.reset();
+    }
     if (_edit_request && !_listing.load()) {
         const EditRequest request = std::move(*_edit_request);
         _edit_request.reset();
-        show_camera(request.camera);
         start_editing(stencil, request.set);
     }
     upload_preview();
@@ -1934,7 +1954,7 @@ void SegmentPanel::draw(MaskSettings& settings, app::FrameStencil& stencil) {
 
     ImGui::Spacing();
     ImGui::BeginDisabled(_busy.load());
-    if (ui::Button(dmsg::preview_try_it, ImVec2(-1, 30))) _needs_run = true;
+    if (ui::Button(dmsg::preview_try_it, ImVec2(-1, px(30.0f)))) _needs_run = true;
     ImGui::EndDisabled();
 
     // Rerun once the user stops typing, so every keystroke does not queue a
@@ -1954,17 +1974,17 @@ void SegmentPanel::draw(MaskSettings& settings, app::FrameStencil& stencil) {
         model_missing = _model_missing;
         // Segmentation errors and progress come from the inference layer.
         if (!_error.empty())
-            ui::TextColoredWrappedRaw(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), _error);
+            ui::TextColoredWrappedRaw(kErr, _error);
         else if (!_status.empty() && !model_missing)
             ui::TextDisabledRaw(_status);
         kept_fraction = _kept_fraction;
         feature_fraction = _feature_fraction;
     }
     if (model_missing && !_pick_model) {
-        ui::TextColoredWrapped(ImVec4(1.0f, 0.45f, 0.45f, 1.0f),
+        ui::TextColoredWrapped(kErr,
                                spirula::i18n::msg::log::err_no_model_selected);
     } else if (model_missing) {
-        ui::TextColoredWrapped(ImVec4(0.95f, 0.75f, 0.30f, 1.0f), dmsg::preview_needs_model,
+        ui::TextColoredWrapped(kWarn, dmsg::preview_needs_model,
                                {dmsg::mask_enable.get()});
         const MaskModelFiles picked = _pick_model();
         if (!picked.empty()) {
@@ -1983,7 +2003,7 @@ void SegmentPanel::draw(MaskSettings& settings, app::FrameStencil& stencil) {
             ui::Text(dmsg::preview_features_kept_fraction, {pct});
         }
         if (kept_fraction < 0.05f)
-            ui::TextColoredWrapped(ImVec4(0.95f, 0.75f, 0.30f, 1.0f),
+            ui::TextColoredWrapped(kWarn,
                                    settings.keep_subject
                                        ? dmsg::preview_almost_nothing_kept
                                        : dmsg::preview_almost_all_masked);

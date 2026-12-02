@@ -9,10 +9,10 @@ all carry on from where they stopped.
 
 1. While training, press **Stop** and choose **Stop and Save**. The current
    step finishes and a checkpoint is written into the run's output folder, for
-   example `outputs/<run>/step-000012000.ckpt/`, next to its `config.json`.
+   example `outputs/<run>/<run>.tar`, next to its `config.json`.
 2. Later, choose **File > Resume Training...** or **Resume Training...** on the
    Home screen, and pick that run folder. You can also pick a specific
-   `step-*.ckpt` folder inside it.
+   retained `<run>_step-*.tar` file (legacy `step-*.ckpt` folders also work).
 3. The run's dataset opens on the training screen with the run's own settings,
    and the seed line reads that the Gaussians come from the checkpoint. Press
    **Start** to continue from the saved step toward the run's original step
@@ -30,14 +30,24 @@ fresh.
 
 ## What a save contains
 
-`splat.ply` contains filtered, dequantized splats for viewing and export.
-Saving copies their parameters to the CPU, filters invalid or inactive rows,
-then packs the binary PLY in parallel into chunks of up to 8 MiB. `state.tar`
-streams the saved device buffers in chunks of up to 32 MiB without that
-per-splat conversion. Both are written with a `.tmp` suffix and renamed after
-all checkpoint files have closed successfully. A completed `splat.ply.tmp`
-can therefore remain while `state.tar.tmp` is still being written. These are
-buffered writes; timings depend on the OS cache and competing disk activity.
+`<run>.ply` contains filtered, dequantized splats for viewing and export;
+`<run>.tar` contains the native training state. Both sit beside `config.json`.
+With `save_only_latest_checkpoint=false`, both names gain `_step-000012000`
+for that step. There is one PLY per checkpoint, without links or copies.
+
+Periodic saves capture the state before the next training step. When host
+memory headroom permits, they write that snapshot in the background while
+training continues; otherwise they stream bounded chunks synchronously.
+Host memory headroom is the smaller of free RAM and what a memory limit on the
+process leaves: a cgroup on Linux, a job object on Windows. If a background write is still
+running when the next save is due, training waits for it, so saves never queue
+and only one snapshot is held at a time. The PLY writer filters and packs on the CPU and applies Y-up conversion as
+configured; Spirula reverses that conversion when decoding the PLY.
+
+All output streams close successfully under `.tmp` names before any output
+is published. The PLY goes first, then `background.webp` if present, then the
+TAR. Each replacement is atomic, but readers opening files during the
+replacement burst can see a mix of generations.
 
 A checkpoint written **when a run is stopped before its last step** always
 holds everything needed to continue: the world parameters, optimizer state and
@@ -56,14 +66,14 @@ checkpoints kept when only the newest is not, follow `save_full_checkpoint`.
 With it off they are smaller, without optimizer state: they hold the finished
 splats for viewing, export and meshing, but cannot continue training.
 
-**Stop without saving** writes nothing, and `steps_per_save = 0` disables
-checkpoints entirely, including the one on stop.
+**Stop without saving** waits for any periodic save already in progress but
+does not start a final save. `steps_per_save = 0` disables all checkpoints.
 
 ## On the command line
 
 ```text
 spirula train --resume outputs/<run>
-spirula train --resume outputs/<run>/step-000012000.ckpt
+spirula train --resume outputs/<run>/<run>_step-000012000.tar
 ```
 
 The first form picks the latest checkpoint in the run. Settings come from the

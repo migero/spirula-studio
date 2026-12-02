@@ -7,14 +7,22 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <new>
 #include <string>
 #include <vector>
+
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 #include "sfm/ba/CpuCamera.h"
 #include "sfm/ba/CpuDense.h"
@@ -176,11 +184,20 @@ public:
                                        "iter %3d: CG hit %u-iteration cap, dense fallback",
                                        it, usedCap);
                         restore();
+                        auto tf = Clock::now();
                         newCost = iterate(damping, true, false);
+                        prof_.fallback += lapSince(tf);
                         stats_.cg_fallbacks++;
                         if (++consec_fallbacks >= 3) {
                             useCG_ = false;
                             stats_.solver = "cg->dense";
+                            camRows_.reset();
+                            camRows32_.reset();
+                            camRowOff_ = std::vector<uint64_t>();
+                            camPoint_ = std::vector<uint32_t>();
+                            camPos_ = std::vector<uint32_t>();
+                            tcG_.reset();
+                            tcRun_ = std::vector<uint32_t>();
                             if (opt_.verbose)
                                 sfm::slog::diag(sfm::slog::Tag::Map,
                                            "[cpu] repeated CG stalls, switching to dense");
@@ -225,11 +242,46 @@ public:
         stats_.final_damping = damping;
         stats_.solve_seconds =
             std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t0).count();
-        if (spirula::env("SFM_MAP_PROF"))
+        if (spirula::env("SFM_MAP_PROF")) {
             sfm::slog::diag(sfm::slog::Tag::Map,
                             "[prof]   cpu ba: jac %.3f prep %.3f schur %.3f linear %.3f "
                        "back %.3f cost %.3f s",
                        prof_.jac, prof_.prep, prof_.schur, prof_.lin, prof_.back, prof_.cost);
+            const double vec = prof_.pcg - prof_.gather - prof_.bmul - prof_.scatter -
+                               prof_.priorMv - prof_.prec - prof_.coarse;
+            sfm::slog::diag(sfm::slog::Tag::Map,
+                            "[prof]   cpu ba linear: n %u pcg_runs %u pcg_its %u pcg %.3f "
+                            "gather %.3f bmul %.3f scatter %.3f prior %.3f prec %.3f coarse %.3f "
+                            "vec %.3f dense_solves %u dprior %.3f factor %.3f tri %.3f "
+                            "fallbacks %d fallback_s %.3f",
+                            n_, prof_.pcgRuns, prof_.pcgIts, prof_.pcg, prof_.gather, prof_.bmul,
+                            prof_.scatter, prof_.priorMv, prof_.prec, prof_.coarse, vec,
+                            prof_.dsolves, prof_.dprior, prof_.dfactor, prof_.dtri,
+                            stats_.cg_fallbacks, prof_.fallback);
+            uint32_t extImg = 0, intrImg = 0;
+            uint64_t extObs = 0, intrObs = 0;
+            for (uint32_t img = 0; img < nImg_; img++) {
+                const uint32_t nobs = P_.cam_obs_ranges[img + 1] - P_.cam_obs_ranges[img];
+                if (eoff_[img] != kNoSlot && efree_[img] < 6) extImg++, extObs += nobs;
+                withModel(model_[img], [&](auto M) {
+                    if (gz_[img] < decltype(M)::kNumIntr) intrImg++, intrObs += nobs;
+                });
+            }
+            sfm::slog::diag(sfm::slog::Tag::Map,
+                            "[prof]   cpu ba schur-jac: threads %d n %u shared %u passes %u "
+                            "jbackup %.3f jpass %.3f jtask_max %.3f jtask_sum %.3f jtasks %u "
+                            "jprior %.3f asms %u szero %.3f spair %.3f stask_max %.3f "
+                            "stask_sum %.3f stasks %u sfold %.3f pairs %llu cdiag %.3f cprior %.3f "
+                            "cpfac %.3f cbuilds %u cbasis %.3f casm %.3f cfac %.3f centries %llu "
+                            "ext_img %u ext_obs %llu intr_img %u intr_obs %llu",
+                            nthreads_, n_, m_, prof_.passes, prof_.jbackup, prof_.jpass,
+                            prof_.jtaskMax, prof_.jtaskSum, prof_.jtasks, prof_.jprior, prof_.asms,
+                            prof_.szero, prof_.spair, prof_.staskMax, prof_.staskSum, prof_.stasks,
+                            prof_.sfold, (unsigned long long)prof_.pairs, prof_.cdiag, prof_.cprior,
+                            prof_.cpfac, prof_.cbuilds, prof_.cbasis, prof_.casm, prof_.cfac,
+                            (unsigned long long)prof_.centries, extImg,
+                            (unsigned long long)extObs, intrImg, (unsigned long long)intrObs);
+        }
     }
 
     const SolverStats& stats() const { return stats_; }
@@ -281,6 +333,7 @@ private:
 
     void buildImageTables() {
         dof_.resize(nImg_);
+        cols_.resize(nImg_);
         gz_.resize(nImg_);
         icol_.resize(nImg_);
         ioff_.resize(nImg_);
@@ -305,15 +358,33 @@ private:
             icol_[i] = g.intr_col;
             ioff_[i] = g.intr_offset;
             model_[i] = (uint8_t)g.model;
+            imageColumns(P_, i, cols_[i].data());
         }
         exclusive_ = exclusiveGroups(P_);
+        if (poseDim_ > n_)
+            throw std::runtime_error("BA parameter columns overlap");
         tail_ = n_ - poseDim_;
+        // schurPair routes whole column spans, so every member's and group's
+        // columns must lie in the tail, disjoint from all others. The builders do so.
+        std::vector<std::pair<uint64_t, uint64_t>> spans;
+        for (const BAProblem::Member& m : P_.members)
+            if (m.n_free) spans.emplace_back(m.ext_col, m.n_free);
+        for (const BAProblem::Group& gr : P_.groups)
+            if (gr.n_intr) spans.emplace_back(gr.intr_col, gr.n_intr);
+        std::sort(spans.begin(), spans.end());
+        uint64_t end = poseDim_;
+        for (const auto& [c0, n] : spans) {
+            if (c0 < end || c0 + n > n_)
+                throw std::runtime_error("BA parameter columns overlap");
+            end = c0 + n;
+        }
 
         // Rows an image-per-task assembly cannot own outright: a member's
         // extrinsic columns (every frame of the rig touches them) and the
         // columns of an intrinsics group that more than one image refines.
         srow_.assign(tail_, -1);
         sharedCol_.clear();
+        exclusiveEnd_ = 0;
         for (const BAProblem::Member& m : P_.members)
             for (uint32_t j = 0; j < m.n_free; j++) {
                 srow_[m.ext_col - poseDim_ + j] = (int)sharedCol_.size();
@@ -321,7 +392,11 @@ private:
             }
         for (size_t g = 0; g < P_.groups.size(); g++) {
             const BAProblem::Group& gr = P_.groups[g];
-            if (guse[g] < 2 || gr.n_intr == 0) continue;
+            if (gr.n_intr == 0) continue;
+            if (guse[g] < 2) {
+                if (guse[g]) exclusiveEnd_ = std::max(exclusiveEnd_, gr.intr_col + gr.n_intr);
+                continue;
+            }
             for (uint32_t j = 0; j < gr.n_intr; j++) {
                 srow_[gr.intr_col - poseDim_ + j] = (int)sharedCol_.size();
                 sharedCol_.push_back(gr.intr_col + j);
@@ -334,7 +409,7 @@ private:
     }
 
     static double defaultBudgetMB() {
-        const size_t ram = spirula::physicalRamBytes();
+        const size_t ram = spirula::totalRamBytes();
         // Half the machine, not nine tenths of it: unlike a GPU heap this is
         // shared with the rest of the pipeline (features, matches, the
         // reconstruction) and with the page cache.
@@ -369,10 +444,9 @@ private:
     // assembly's quadratic cost in track length shows: 7.4 s dense against 1.5 s
     // CG, same cost, on 1068 images averaging 70 a track (GPU's: Solver.h).
     double denseSeconds() const {
-        double t1 = 0, t2 = 0;
+        double t2 = 0;
         for (uint32_t p = 0; p < nPts_; p++) {
             const double t = P_.obs_ranges[p + 1] - P_.obs_ranges[p];
-            t1 += t;
             t2 += t * t;
         }
         double dof2 = 0;
@@ -441,8 +515,34 @@ private:
         buildCamTables(P_);         // the dense path walks the same per-image lists
         if (useCG_) buildPrecBlocks(P_, exclusive_);
         cgMaxit_ = (uint32_t)opt_.cg_max_iters;
+        // CG's caches hold values it can also read in place, so they are left out
+        // of the choices above and take only the budget's spare room, rows first.
+        const char* cacheEnv = spirula::env("SFM_BA_CPU_CACHE");
+        double spareMB = budget - needMB, wantMB = 0;
+        auto fits = [&](double mb) {
+            wantMB += mb;
+            if (cacheEnv) return cacheEnv[0] == '1';
+            if (mb > spareMB) return false;
+            spareMB -= mb;
+            return true;
+        };
+        const double rowsMB = ((double)P_.jc_total + 6.0 * nObs_) * (jac32_ ? 4 : 8) + 8.0 * nObs_;
+        camCache_ = useCG_ && fits(rowsMB / (1024.0 * 1024.0));
         if (tcN_) {
             buildCoarseEntries(P_, tcK_, tcEnt_, tcKey_);
+            // Entries name runs; tcRun_ holds each run's first observation.
+            std::vector<uint32_t> runOf(nObs_);
+            for (uint32_t p = 0; p < nPts_; p++)
+                for (uint32_t o = P_.obs_ranges[p]; o < P_.obs_ranges[p + 1]; o++) {
+                    if (o == P_.obs_ranges[p] ||
+                        frame_[P_.obs_image[o]] / tcK_ != frame_[P_.obs_image[o - 1]] / tcK_)
+                        tcRun_.push_back(o);
+                    runOf[o] = (uint32_t)tcRun_.size() - 1;
+                }
+            for (uint32_t& o : tcEnt_) o = runOf[o];
+            // coarseBuild() fills every run's G before reading one.
+            if (fits(21.0 * 8 * tcRun_.size() / (1024.0 * 1024.0)))
+                tcG_.reset(new (std::nothrow) double[21 * tcRun_.size()]);
             const uint32_t nc = tcN_ / 7;
             std::vector<uint64_t> w(nc + 1, 0);
             for (uint32_t c = 0; c < nc; c++)
@@ -456,6 +556,13 @@ private:
             tcY_.assign(tcN_, 0.0);
             tcDiag_.assign(tcN_, 0.0);
         }
+        static std::atomic<bool> saidCache{false};
+        if (useCG_ && !cacheEnv && (!camCache_ || (tcN_ && !tcG_)) && !saidCache.exchange(true))
+            sfm::slog::diag(sfm::slog::Tag::Map,
+                            "[cpu] a CG solve's %.0f MB of caches did not fit beside its ~%.0f MB "
+                            "in the %.0f MB budget; it reads Jacobians in place, more slowly, "
+                            "whenever that is so",
+                            wantMB, needMB, budget);
     }
 
     void allocate() {
@@ -497,6 +604,10 @@ private:
         snapToFrames(asmSplit_);
         snapToFrames(cgSplit_);
         const int nAsm = (int)asmSplit_.size() - 1, nCg = (int)cgSplit_.size() - 1;
+        // Points come in id order, which bunches the long old tracks: equal point
+        // counts gave one task 2.6x the mean observations (F-PI, 16 threads).
+        const int nPt = taskCount(nPts_, 2048, nthreads_);
+        splitByWeight(P_.obs_ranges, nPt > 1 ? 8 * nPt : 1, ptSplit_);
 
         if (!useCG_ || haveFallback_) {
             S_.init(n_);
@@ -505,6 +616,8 @@ private:
                 sgbuf_.assign((size_t)nAsm * m_, 0.0);
             }
         }
+        camRows_.reset();
+        camRows32_.reset();
         if (useCG_) {
             cgR_.assign(n_, 0.0);
             cgZ_.assign(n_, 0.0);
@@ -518,6 +631,21 @@ private:
                 cgSpIntr_.assign((size_t)nCg * tail_, 0.0);
                 cgGrp_.assign((size_t)nCg * nSharedBlk_ * kCamBlk, 0.0);
             }
+            camRowOff_.assign(nImg_ + 1, 0);
+            for (uint32_t a = 0; a < nImg_; a++)
+                camRowOff_[a + 1] = camRowOff_[a] + (uint64_t)(2 * dof_[a] + 6) *
+                                                        (P_.cam_obs_ranges[a + 1] - P_.cam_obs_ranges[a]);
+            // jacobianPass() fills every row before CG reads it.
+            if (camCache_ && jac32_) camRows32_.reset(new (std::nothrow) float[camRowOff_[nImg_]]);
+            else if (camCache_) camRows_.reset(new (std::nothrow) double[camRowOff_[nImg_]]);
+            if (camCached()) {
+                camPoint_.resize(nObs_);
+                camPos_.resize(nObs_);
+                for (uint32_t t = 0; t < nObs_; t++) {
+                    camPoint_[t] = P_.obs_point[P_.cam_obs[t]];
+                    camPos_[P_.cam_obs[t]] = t;
+                }
+            }
         }
     }
 
@@ -529,17 +657,21 @@ private:
                     sbuf_.capacity() + sgbuf_.capacity() + cgR_.capacity() + cgZ_.capacity() +
                     cgP_.capacity() + cgSp_.capacity() + cgV_.capacity() + cgB_.capacity() +
                     cgM_.capacity() + cgGIntr_.capacity() + cgSpIntr_.capacity() +
-                    cgGrp_.capacity()) *
+                    cgGrp_.capacity() + camRowOff_.capacity()) *
                    8;
         b += tcA_.bytes() + (tcP_.capacity() + tcY_.capacity()) * 8 +
-             (tcEnt_.capacity() + tcKey_.capacity() + Jc32_.capacity() + Jp32_.capacity()) * 4;
+             (tcEnt_.capacity() + tcKey_.capacity() + tcRun_.capacity() + Jc32_.capacity() +
+              Jp32_.capacity() + camPoint_.capacity() + camPos_.capacity()) * 4;
+        if (camCached()) b += camRowOff_.back() * (camRows_ ? sizeof(double) : sizeof(float));
+        if (tcG_) b += 21 * tcRun_.size() * sizeof(double);
         b += S_.bytes() + (P_.cam_obs.capacity() + P_.cam_obs_ranges.capacity() +
                            P_.cam_chunks.capacity() + P_.prec_blocks.capacity()) * 4;
+        b += cols_.capacity() * sizeof(cols_[0]);
         return (double)b / (1024.0 * 1024.0);
     }
 
-    static void splitByWeight(const std::vector<uint64_t>& pre, int ntasks,
-                              std::vector<uint32_t>& out) {
+    template <class T>
+    static void splitByWeight(const std::vector<T>& pre, int ntasks, std::vector<uint32_t>& out) {
         const uint32_t n = (uint32_t)pre.size() - 1;
         out.assign(1, 0);
         for (int t = 1; t < ntasks; t++) {
@@ -561,10 +693,6 @@ private:
         }
     }
 
-    uint32_t imgCols(uint32_t img, uint32_t* cols) const {
-        return imageColumns(P_, img, cols);
-    }
-
     // ================
     // one LM iteration
     // ================
@@ -577,33 +705,50 @@ private:
             mark = now;
             return dt;
         };
+        auto tj = Clock::now();
         if (reuse) {
             Bp_ = Bp0_;  // the point back-substitution overwrote it in place
+            prof_.jbackup += lapSince(tj);
         } else {
             poses0_ = P_.poses;
             exts0_ = P_.exts;
             intr0_ = P_.intr;
             points0_ = P_.points;
+            prof_.jbackup += lapSince(tj);
             jacobianPass();
+            tj = Clock::now();
             Bp0_ = Bp_;
+            prof_.jbackup += lapSince(tj);
+            prof_.passes++;
         }
         if (hasPriors_) prior_.assemble(P_, P_.poses.data(), P_.exts.data(), damping, opt_.fix_rotations);
+        prof_.jprior += lapSince(tj);
         if (!reuse && opt_.gradient_tol > 0 && gradientConverged()) return 0;
         prof_.jac += lap();
         pointPrep(damping);
         prof_.prep += lap();
         if (cg) {
+            auto tc = Clock::now();
             cgCamDiag(damping);
+            prof_.cdiag += lapSince(tc);
             if (hasPriors_) addPriorCg();
+            prof_.cprior += lapSince(tc);
             cgPrecFactor();
+            prof_.cpfac += lapSince(tc);
             if (tcBuild_) coarseBuild();
             prof_.schur += lap();
             cgIters_ = runPCG(cgMaxit_);
         } else {
             schurAssemble(damping);
             prof_.schur += lap();
+            auto t = Clock::now();
             if (hasPriors_) addPriorDense();
-            S_.factorSolve(g_.data(), *pool_, nthreads_);
+            prof_.dprior += lapSince(t);
+            S_.factor(*pool_, nthreads_);
+            prof_.dfactor += lapSince(t);
+            S_.solve(g_.data(), *pool_, nthreads_);
+            prof_.dtri += lapSince(t);
+            prof_.dsolves++;
         }
         prof_.lin += lap();
         dpAccum();
@@ -619,9 +764,9 @@ private:
     // before any Schur reduction: every column and point, priors included.
     bool gradientConverged() {
         gfull_.assign(n_, 0.0);
-        uint32_t cols[kMaxCamDof];
         for (uint32_t a = 0; a < nImg_; a++) {
-            const uint32_t dof = imgCols(a, cols);
+            const uint32_t* cols = cols_[a].data();
+            const uint32_t dof = dof_[a];
             for (uint32_t t = P_.cam_obs_ranges[a]; t < P_.cam_obs_ranges[a + 1]; t++) {
                 const uint32_t o = P_.cam_obs[t];
                 double J_b[2 * kMaxCamDof];
@@ -651,16 +796,24 @@ private:
         P_.points = points0_;
     }
 
-    // Jc, Jp, the weighted residual and the per-point normal blocks. One task
-    // per range of points, so App/Bp need no atomics and every write is
-    // sequential (observations are stored point-major).
+    // Jc, Jp, the weighted residual and the per-point normal blocks, and with CG
+    // the same rows in camera order for the scatter pass. One task per range of
+    // points, so App/Bp need no atomics (observations are stored point-major).
     void jacobianPass() {
+        auto tp = Clock::now();
+        frameRot_.resize(P_.num_frames);
+        for (uint32_t f = 0; f < P_.num_frames; f++) axisTable(&P_.poses[6 * (size_t)f], frameRot_[f]);
+        memberRot_.resize(P_.members.size());
+        for (size_t m = 0; m < P_.members.size(); m++)
+            axisTable(&P_.exts[P_.members[m].ext_offset], memberRot_[m]);
         withLoss(opt_.loss, [&](auto L) {
             using LT = decltype(L);
-            const int nt = taskCount(nPts_, 2048, nthreads_);
+            const int nt = (int)ptSplit_.size() - 1;
+            const bool camOrder = camCached();
+            taskSec_.assign(nt, 0.0);
             pool_->run(nt, nthreads_, [&](int t, int) {
-                int64_t lo, hi;
-                taskRange(nPts_, nt, t, lo, hi);
+                auto t0 = Clock::now();
+                const uint32_t lo = ptSplit_[t], hi = ptSplit_[t + 1];
                 double jcf[2 * kMaxCamDof], jpf[6], r[2], jcl[2 * kMaxCamDof], jpl[6];
                 for (int64_t p = lo; p < hi; p++) {
                     double App[9] = {}, Bp[3] = {};
@@ -670,7 +823,8 @@ private:
                         const uint32_t emask = emask_[img];
                         double* jc = jac32_ ? jcl : &Jc_[P_.jc_off[o]];
                         double* jp = jac32_ ? jpl : &Jp_[6 * (size_t)o];
-                        const double* pose = &P_.poses[6 * (size_t)frame_[img]];
+                        const uint32_t f = frame_[img];
+                        const double* pose = &P_.poses[6 * (size_t)f];
                         withModel(model_[img], [&](auto M) {
                             using MT = decltype(M);
                             // The evaluated block is [6 | NE | kNumIntr]; the
@@ -679,12 +833,14 @@ private:
                             const int NE = rig ? 6 : 0;
                             const int DOF = 6 + NE + MT::kNumIntr;
                             if (rig)
-                                jacobianRig<MT>(pose, &P_.exts[eoff_[img]], &P_.intr[ioff_[img]],
+                                jacobianRig<MT>(frameRot_[f], pose + 3, memberRot_[P_.image_member[img]],
+                                                &P_.exts[eoff_[img] + 3], &P_.intr[ioff_[img]],
                                                 &P_.points[3 * (size_t)p], &P_.obs_xy[2 * (size_t)o],
                                                 r, jcf, jpf);
                             else
-                                jacobian<MT>(pose, &P_.intr[ioff_[img]], &P_.points[3 * (size_t)p],
-                                             &P_.obs_xy[2 * (size_t)o], r, jcf, jpf);
+                                jacobian<MT>(frameRot_[f], pose + 3, &P_.intr[ioff_[img]],
+                                             &P_.points[3 * (size_t)p], &P_.obs_xy[2 * (size_t)o], r, jcf,
+                                             jpf);
                             const double sw =
                                 std::sqrt(LT::weight(r[0] * r[0] + r[1] * r[1], lossParam_));
                             for (int row = 0; row < 2; row++) {
@@ -709,6 +865,18 @@ private:
                         }
                         res_[2 * (size_t)o] = r[0];
                         res_[2 * (size_t)o + 1] = r[1];
+                        if (camOrder) {
+                            const uint32_t w = 2 * dofw;
+                            const uint64_t d = camRowOff_[img] + (uint64_t)(w + 6) *
+                                                                     (camPos_[o] - P_.cam_obs_ranges[img]);
+                            if (jac32_) {
+                                std::memcpy(&camRows32_[d], &Jc32_[P_.jc_off[o]], w * sizeof(float));
+                                std::memcpy(&camRows32_[d + w], &Jp32_[6 * (size_t)o], 6 * sizeof(float));
+                            } else {
+                                std::memcpy(&camRows_[d], jc, w * sizeof(double));
+                                std::memcpy(&camRows_[d + w], jp, 6 * sizeof(double));
+                            }
+                        }
                         for (int i = 0; i < 3; i++) {
                             for (int j = 0; j < 3; j++) {
                                 const double v = jp[i] * jp[j] + jp[3 + i] * jp[3 + j];
@@ -721,8 +889,11 @@ private:
                     memcpy(&App_[9 * (size_t)p], App, sizeof App);
                     memcpy(&Bp_[3 * (size_t)p], Bp, sizeof Bp);
                 }
+                taskSec_[t] = lapSince(t0);
             });
         });
+        prof_.jpass += lapSince(tp);
+        addTaskTimes(prof_.jtaskMax, prof_.jtaskSum, prof_.jtasks);
     }
 
     // W = (App + lambda)^-1, by the adjugate formula of common/linalg.slang.
@@ -760,24 +931,107 @@ private:
     // dense path
     // ================
 
-    void addAt(uint32_t R, uint32_t C, double v, double* sb) {
-        if (R >= poseDim_) {
-            const int k = srow_[R - poseDim_];
-            if (k >= 0) {
-                sb[(size_t)C * m_ + k] += v;
-                return;
+    int sharedSlot(uint32_t col) const {
+        return col >= poseDim_ ? srow_[col - poseDim_] : -1;
+    }
+
+    // Multiple tasks can touch an exclusive row through a shared column.
+    // Buffer those lower entries in the shared column's unused mirrored slots.
+    void addAt(uint32_t r, uint32_t c, double v, double* sb) {
+        const int k = sharedSlot(r);
+        if (k >= 0) sb[(size_t)c * m_ + k] += v;
+        else if (const int j = sharedSlot(c); j >= 0) sb[(size_t)r * m_ + j] += v;
+        else S_.row(r)[c] += v;
+    }
+
+    static void schurSpan(double* dst, const double* j0, const double* j1, uint32_t count,
+                          double z0, double z1) {
+        uint32_t c = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+        const __m128d x = _mm_set1_pd(z0), y = _mm_set1_pd(z1), sign = _mm_set1_pd(-0.0);
+        const __m128i exp = _mm_set_epi32(0x7ff00000, 0, 0x7ff00000, 0);
+        for (; c + 1 < count; c += 2) {
+            const __m128d v = _mm_xor_pd(sign, _mm_add_pd(_mm_mul_pd(x, _mm_loadu_pd(j0 + c)),
+                                                         _mm_mul_pd(y, _mm_loadu_pd(j1 + c))));
+            const __m128i e = _mm_cmpeq_epi32(_mm_and_si128(_mm_castpd_si128(v), exp), exp);
+            const int bad = _mm_movemask_pd(_mm_castsi128_pd(e));
+            if (!bad) {
+                _mm_storeu_pd(dst + c, _mm_add_pd(_mm_loadu_pd(dst + c), v));
+            } else {
+                if (!(bad & 1)) dst[c] += _mm_cvtsd_f64(v);
+                if (!(bad & 2)) dst[c + 1] += _mm_cvtsd_f64(_mm_unpackhi_pd(v, v));
             }
         }
-        S_.row(R)[C] += v;
-    }
-    // An element whose two columns coincide is reached by both orderings of the
-    // observation pair, so it takes the value twice.
-    void addSym(uint32_t u, uint32_t v, double val, double* sb) {
-        if (u == v) {
-            addAt(u, u, val + val, sb);
-            return;
+#endif
+        for (; c < count; c++) {
+            const double v = -(z0 * j0[c] + z1 * j1[c]);
+            if (std::isfinite(v)) dst[c] += v;
         }
-        addAt(u > v ? u : v, u > v ? v : u, val, sb);
+    }
+
+    void schurPair(const uint32_t* colsA, const uint32_t* colsB, const uint32_t aEnd[4],
+                   const uint32_t bEnd[4], const double* z0, const double* z1,
+                   const double* Jcj, double* sb) {
+        const double* j1 = Jcj + bEnd[3];
+        const bool differentFrame = colsA[0] != colsB[0];
+        if (differentFrame)
+            for (uint32_t r = 0; r < 6; r++)
+                schurSpan(S_.row(colsA[0] + r) + colsB[0], Jcj, j1, 6, z0[r], z1[r]);
+        // Pose, extrinsic and intrinsics spans are contiguous and either coincide
+        // or are disjoint. Keep A spans in order for the mirrored destinations.
+        for (int ai = 0; ai < 3; ai++) {
+            const uint32_t a = aEnd[ai], na = aEnd[ai + 1] - a;
+            if (!na) continue;
+            const uint32_t R = colsA[a];
+            const int ar = sharedSlot(R);
+            for (int bi = differentFrame && ai == 0 ? 1 : 0; bi < 3; bi++) {
+                const uint32_t b = bEnd[bi], nb = bEnd[bi + 1] - b;
+                if (!nb) continue;
+                const uint32_t C = colsB[b];
+                const bool same = R == C;
+                if (R <= C) {
+                    const int br = sharedSlot(C);
+                    if (br >= 0) {
+                        for (uint32_t r = 0; r < na; r++) {
+                            const uint32_t lo = same ? r + 1 : 0;
+                            if (lo < nb)
+                                schurSpan(sb + (size_t)(R + r) * m_ + br + lo,
+                                          Jcj + b + lo, j1 + b + lo, nb - lo, z0[a + r], z1[a + r]);
+                        }
+                    } else if (ar >= 0) {
+                        for (uint32_t c = 0; c < nb; c++)
+                            schurSpan(sb + (size_t)(C + c) * m_ + ar, z0 + a, z1 + a, na,
+                                      Jcj[b + c], j1[b + c]);
+                    } else {
+                        for (uint32_t c = 0; c < nb; c++)
+                            schurSpan(S_.row(C + c) + R, z0 + a, z1 + a, same ? c : na,
+                                      Jcj[b + c], j1[b + c]);
+                    }
+                    if (!same) continue;
+                    // The upper contribution to a folded entry precedes its lower one.
+                    for (uint32_t r = 0; r < na; r++) {
+                        const double v = -(z0[a + r] * Jcj[b + r] + z1[a + r] * j1[b + r]);
+                        if (std::isfinite(v)) addAt(R + r, R + r, v + v, sb);
+                    }
+                }
+                if (ar >= 0) {
+                    for (uint32_t c = 0; c < nb; c++) {
+                        const uint32_t lo = same ? c + 1 : 0;
+                        if (lo < na)
+                            schurSpan(sb + (size_t)(C + c) * m_ + ar + lo,
+                                      z0 + a + lo, z1 + a + lo, na - lo, Jcj[b + c], j1[b + c]);
+                    }
+                } else if (const int br = sharedSlot(C); br >= 0) {
+                    for (uint32_t r = 0; r < na; r++)
+                        schurSpan(sb + (size_t)(R + r) * m_ + br, Jcj + b, j1 + b, nb,
+                                  z0[a + r], z1[a + r]);
+                } else {
+                    for (uint32_t r = 0; r < na; r++)
+                        schurSpan(S_.row(R + r) + C, Jcj + b, j1 + b, same ? r : nb,
+                                  z0[a + r], z1[a + r]);
+                }
+            }
+        }
     }
     void addG(uint32_t col, double v, double* sg) {
         if (col >= poseDim_) {
@@ -791,6 +1045,7 @@ private:
     }
 
     void schurAssemble(double lambda) {
+        auto ts = Clock::now();
         S_.zero(*pool_, nthreads_);
         std::fill(g_.begin(), g_.end(), 0.0);
         if (m_) {
@@ -799,16 +1054,23 @@ private:
         }
         const double dmp = 1.0 + lambda;
         const int nt = (int)asmSplit_.size() - 1;
+        taskSec_.assign(nt, 0.0);
+        taskPairs_.assign(nt, 0);
+        prof_.szero += lapSince(ts);
         pool_->run(nt, nthreads_, [&](int task, int) {
+            auto t0 = Clock::now();
+            uint64_t pairs = 0;
             double* sb = m_ ? &sbuf_[(size_t)task * m_ * n_] : nullptr;
             double* sg = m_ ? &sgbuf_[(size_t)task * m_] : nullptr;
-            uint32_t colsA[kMaxCamDof];
             double z0[kMaxCamDof], z1[kMaxCamDof];
             for (uint32_t a = asmSplit_[task]; a < asmSplit_[task + 1]; a++) {
-                const uint32_t dofi = imgCols(a, colsA);
+                const uint32_t* colsA = cols_[a].data();
+                const uint32_t dofi = dof_[a];
+                const uint32_t aEnd[4] = {0, 6, 6u + efree_[a], dofi};
                 for (uint32_t t = P_.cam_obs_ranges[a]; t < P_.cam_obs_ranges[a + 1]; t++) {
                     const uint32_t oi = P_.cam_obs[t];
                     const uint32_t p = P_.obs_point[oi];
+                    pairs += oi - P_.obs_ranges[p];
                     const double* Wp = &W_[9 * (size_t)p];
                     double Jpi_b[6];
                     const double* Jpi = jpRow(oi, Jpi_b);
@@ -850,57 +1112,38 @@ private:
                             continue;
                         }
                         const uint32_t b = P_.obs_image[oj];
-                        const uint32_t dofj = dof_[b];
                         double Jcj_b[2 * kMaxCamDof];
                         const double* Jcj = jcRow(oj, Jcj_b);
-                        uint32_t colsB[kMaxCamDof];
-                        imgCols(b, colsB);
-                        // Track images ascend, so frame(b) <= frame(a): two
-                        // frames put the pose x pose block below the diagonal,
-                        // one frame (rig-mates) folds both orderings onto it.
-                        if (frame_[a] != frame_[b]) {
-                            const uint32_t bp = 6 * frame_[b];
-                            for (uint32_t r = 0; r < 6; r++) {
-                                double* Srow = S_.row(colsA[r]) + bp;
-                                for (uint32_t c = 0; c < 6; c++) {
-                                    const double v = -(z0[r] * Jcj[c] + z1[r] * Jcj[dofj + c]);
-                                    if (std::isfinite(v)) Srow[c] += v;
-                                }
-                                for (uint32_t c = 6; c < dofj; c++) {
-                                    const double v = -(z0[r] * Jcj[c] + z1[r] * Jcj[dofj + c]);
-                                    if (std::isfinite(v)) addAt(colsB[c], colsA[r], v, sb);
-                                }
-                            }
-                            for (uint32_t r = 6; r < dofi; r++)
-                                for (uint32_t c = 0; c < dofj; c++) {
-                                    const double v = -(z0[r] * Jcj[c] + z1[r] * Jcj[dofj + c]);
-                                    if (std::isfinite(v)) addSym(colsA[r], colsB[c], v, sb);
-                                }
-                        } else {
-                            for (uint32_t r = 0; r < dofi; r++)
-                                for (uint32_t c = 0; c < dofj; c++) {
-                                    const double v = -(z0[r] * Jcj[c] + z1[r] * Jcj[dofj + c]);
-                                    if (std::isfinite(v)) addSym(colsA[r], colsB[c], v, sb);
-                                }
-                        }
+                        const uint32_t bEnd[4] = {0, 6, 6u + efree_[b], dof_[b]};
+                        schurPair(colsA, cols_[b].data(), aEnd, bEnd, z0, z1, Jcj, sb);
                     }
                 }
             }
+            taskPairs_[task] = pairs;
+            taskSec_[task] = lapSince(t0);
         });
+        prof_.spair += lapSince(ts);
+        addTaskTimes(prof_.staskMax, prof_.staskSum, prof_.stasks);
+        for (uint64_t c : taskPairs_) prof_.pairs += c;
+        prof_.asms++;
         if (!m_) return;
         const int nt2 = taskCount(n_, 4096, nthreads_);
         pool_->run(nt2, nthreads_, [&](int t, int) {
             int64_t lo, hi;
             taskRange(n_, nt2, t, lo, hi);
+            const int64_t exclusiveHi = std::min<int64_t>(hi, exclusiveEnd_);
             for (uint32_t k = 0; k < m_; k++) {
                 const uint32_t R = sharedCol_[k];
                 double* Srow = S_.row(R);
-                for (int64_t c = lo; c < hi && c <= (int64_t)R; c++) {
+                const auto sumSlot = [&](int64_t c) {
                     double s = 0;
                     for (int q = 0; q < nt; q++)
                         s += sbuf_[(size_t)q * m_ * n_ + (size_t)c * m_ + k];
-                    Srow[c] += s;
-                }
+                    return s;
+                };
+                for (int64_t c = lo; c < hi && c <= (int64_t)R; c++) Srow[c] += sumSlot(c);
+                for (int64_t r = std::max(lo, (int64_t)R + 1); r < exclusiveHi; r++)
+                    if (sharedSlot((uint32_t)r) < 0) S_.row((uint32_t)r)[R] += sumSlot(r);
             }
         });
         for (uint32_t k = 0; k < m_; k++) {
@@ -908,6 +1151,7 @@ private:
             for (int q = 0; q < nt; q++) s += sgbuf_[(size_t)q * m_ + k];
             g_[sharedCol_[k]] += s;
         }
+        prof_.sfold += lapSince(ts);
     }
 
     // ================
@@ -992,20 +1236,21 @@ private:
         pool_->run(nt, nthreads_, [&](int task, int) {
             double* gi = exclusive_ ? nullptr : &cgGIntr_[(size_t)task * tail_];
             double* gb = exclusive_ ? nullptr : &cgGrp_[(size_t)task * nSharedBlk_ * kCamBlk];
-            uint32_t cols[kMaxCamDof];
             double accB[kCamBlk], accM[kCamBlk], gacc[kMaxCamDof], z0[kMaxCamDof], z1[kMaxCamDof];
             for (uint32_t img = cgSplit_[task]; img < cgSplit_[task + 1]; img++) {
-                const uint32_t dof = imgCols(img, cols);
+                const uint32_t* cols = cols_[img].data();
+                const uint32_t dof = dof_[img];
                 const uint32_t nb = dof * (dof + 1) / 2;
                 std::fill(accB, accB + nb, 0.0);
                 std::fill(accM, accM + nb, 0.0);
                 std::fill(gacc, gacc + dof, 0.0);
-                for (uint32_t t = P_.cam_obs_ranges[img]; t < P_.cam_obs_ranges[img + 1]; t++) {
-                    const uint32_t o = P_.cam_obs[t], p = P_.obs_point[o];
-                    double Jc_b[2 * kMaxCamDof];
-                    const double* Jc = jcRow(o, Jc_b);
-                    double Jp_b[6];
-                    const double* Jp = jpRow(o, Jp_b);
+                uint64_t d = camRowOff_[img];
+                for (uint32_t t = P_.cam_obs_ranges[img]; t < P_.cam_obs_ranges[img + 1];
+                     t++, d += 2 * dof + 6) {
+                    const uint32_t o = P_.cam_obs[t];
+                    double row_b[2 * kMaxCamDof + 6];
+                    const double *Jc, *Jp;
+                    const uint32_t p = camObs(t, d, dof, row_b, Jc, Jp);
                     const double* Wp = &W_[9 * (size_t)p];
                     const double* Bp = &Bp_[3 * (size_t)p];
                     double Y[6];
@@ -1115,6 +1360,7 @@ private:
     }
 
     void cgPrecApply(const std::vector<double>& r, std::vector<double>& z) {
+        auto tp = Clock::now();
         const uint32_t nblk = P_.num_prec_blocks;
         const int nt = taskCount(nblk, 256, nthreads_);
         pool_->run(nt, nthreads_, [&](int t, int) {
@@ -1140,7 +1386,9 @@ private:
                 for (uint32_t i = 0; i < dof; i++) z[cols[i]] = y[i];
             }
         });
+        prof_.prec += lapSince(tp);
         if (tcUse_) coarseApply(r, z);
+        prof_.coarse += lapSince(tp);
     }
 
     // ================
@@ -1181,8 +1429,10 @@ private:
         });
     }
 
-    // G = sum over the run starting at observation o of P_f^T Jc_pose^T Jp.
-    void coarseRunG(uint32_t o, uint32_t end, double* G) const {
+    // G = sum over run r of P_f^T Jc_pose^T Jp.
+    const double* runG(uint32_t r, double* G) const {
+        uint32_t o = tcRun_[r];
+        const uint32_t end = P_.obs_ranges[P_.obs_point[o] + 1];
         std::fill(G, G + 21, 0.0);
         const uint32_t c = frame_[P_.obs_image[o]] / tcK_;
         for (; o < end && frame_[P_.obs_image[o]] / tcK_ == c; o++) {
@@ -1201,14 +1451,26 @@ private:
                 for (int j = 0; j < 3; j++) G[3 * i + j] += q0 * Jp[j] + q1 * Jp[3 + j];
             }
         }
+        return G;
     }
 
     // A_c = P^T S P, factored. A task owns a range of block rows, so every
     // write is its own: the B part from its frames' images, the Schur part
     // from the run pairs keyed to its rows.
     void coarseBuild() {
+        auto tb = Clock::now();
         coarseBasis();
+        prof_.cbasis += lapSince(tb);
         tcA_.zero(*pool_, nthreads_);
+        if (tcG_) {
+            const uint32_t nr = (uint32_t)tcRun_.size();
+            const int ntr = taskCount(nr, 4096, nthreads_);
+            pool_->run(ntr, nthreads_, [&](int t, int) {
+                int64_t lo, hi;
+                taskRange(nr, ntr, t, lo, hi);
+                for (int64_t r = lo; r < hi; r++) runG((uint32_t)r, &tcG_[21 * (size_t)r]);
+            });
+        }
         const int nt = (int)tcSplit_.size() - 1;
         pool_->run(nt, nthreads_, [&](int task, int) {
             for (uint32_t c = tcSplit_[task]; c < tcSplit_[task + 1]; c++) {
@@ -1233,19 +1495,18 @@ private:
                         }
                     }
                 }
-                double G[21], GW[21];
+                double GW[21], Gb[21];
                 for (uint32_t cv = 0; cv <= c; cv++) {
                     const uint64_t key = (uint64_t)c * (c + 1) / 2 + cv;
                     for (uint32_t e = tcKey_[key]; e < tcKey_[key + 1]; e++) {
-                        const uint32_t ou = tcEnt_[2 * (size_t)e], ov = tcEnt_[2 * (size_t)e + 1];
-                        const uint32_t p = P_.obs_point[ou], end = P_.obs_ranges[p + 1];
-                        const double* W = &W_[9 * (size_t)p];
-                        coarseRunG(ou, end, G);
+                        const uint32_t ru = tcEnt_[2 * (size_t)e], rv = tcEnt_[2 * (size_t)e + 1];
+                        const double* W = &W_[9 * (size_t)P_.obs_point[tcRun_[ru]]];
+                        const double* G = tcG_ ? &tcG_[21 * (size_t)ru] : runG(ru, Gb);
                         for (int i = 0; i < 7; i++)
                             for (int j = 0; j < 3; j++)
                                 GW[3 * i + j] = G[3 * i] * W[j] + G[3 * i + 1] * W[3 + j] +
                                                 G[3 * i + 2] * W[6 + j];
-                        if (ov != ou) coarseRunG(ov, end, G);
+                        if (rv != ru) G = tcG_ ? &tcG_[21 * (size_t)rv] : runG(rv, Gb);
                         for (uint32_t i = 0; i < 7; i++) {
                             double* row = tcA_.row(7 * c + i) + 7 * cv;
                             for (uint32_t j = 0; j < 7 && 7 * cv + j <= 7 * c + i; j++) {
@@ -1265,7 +1526,11 @@ private:
                 }
             }
         });
+        prof_.casm += lapSince(tb);
         tcA_.factor(*pool_, nthreads_, tcDiag_.data(), 1e-6);
+        prof_.cfac += lapSince(tb);
+        prof_.cbuilds++;
+        prof_.centries += tcEnt_.size() / 2;
     }
 
     void coarseApply(const std::vector<double>& r, std::vector<double>& z) {
@@ -1293,11 +1558,9 @@ private:
     }
 
     void cgGather() {
-        const int nt = taskCount(nPts_, 1024, nthreads_);
+        const int nt = (int)ptSplit_.size() - 1;
         pool_->run(nt, nthreads_, [&](int t, int) {
-            int64_t lo, hi;
-            taskRange(nPts_, nt, t, lo, hi);
-            uint32_t cols[kMaxCamDof];
+            const uint32_t lo = ptSplit_[t], hi = ptSplit_[t + 1];
             for (int64_t p = lo; p < hi; p++) {
                 double u0 = 0, u1 = 0, u2 = 0;
                 for (uint32_t o = P_.obs_ranges[p]; o < P_.obs_ranges[p + 1]; o++) {
@@ -1306,7 +1569,8 @@ private:
                     const double* Jc = jcRow(o, Jc_b);
                     double Jp_b[6];
                     const double* Jp = jpRow(o, Jp_b);
-                    const uint32_t dof = imgCols(img, cols);
+                    const uint32_t* cols = cols_[img].data();
+                    const uint32_t dof = dof_[img];
                     double d0 = 0, d1 = 0;
                     for (uint32_t a = 0; a < dof; a++) {
                         const double xa = cgP_[cols[a]];
@@ -1327,15 +1591,16 @@ private:
     // Sp = B p, then Sp -= sum_obs Acp v. A frame's rows belong to one task
     // (rig-mates share a task); the tail past the poses is summed per task.
     void cgMatvec() {
+        auto tm = Clock::now();
         const int nt = (int)cgSplit_.size() - 1;
         if (!exclusive_) std::fill(cgSpIntr_.begin(), cgSpIntr_.end(), 0.0);
         const bool rigs = P_.hasRigs();
         if (rigs) std::fill(cgSp_.begin(), cgSp_.begin() + poseDim_, 0.0);
         pool_->run(nt, nthreads_, [&](int task, int) {
             double* si = exclusive_ ? nullptr : &cgSpIntr_[(size_t)task * tail_];
-            uint32_t cols[kMaxCamDof];
             for (uint32_t img = cgSplit_[task]; img < cgSplit_[task + 1]; img++) {
-                const uint32_t dof = imgCols(img, cols);
+                const uint32_t* cols = cols_[img].data();
+                const uint32_t dof = dof_[img];
                 const double* B = &cgB_[(size_t)kCamBlk * img];
                 for (uint32_t r = 0; r < dof; r++) {
                     double acc = 0;
@@ -1350,20 +1615,20 @@ private:
                 }
             }
         });
+        prof_.bmul += lapSince(tm);
         pool_->run(nt, nthreads_, [&](int task, int) {
             double* si = exclusive_ ? nullptr : &cgSpIntr_[(size_t)task * tail_];
-            uint32_t cols[kMaxCamDof];
             double acc[kMaxCamDof];
             for (uint32_t img = cgSplit_[task]; img < cgSplit_[task + 1]; img++) {
-                const uint32_t dof = imgCols(img, cols);
+                const uint32_t* cols = cols_[img].data();
+                const uint32_t dof = dof_[img];
                 std::fill(acc, acc + dof, 0.0);
-                for (uint32_t t = P_.cam_obs_ranges[img]; t < P_.cam_obs_ranges[img + 1]; t++) {
-                    const uint32_t o = P_.cam_obs[t], p = P_.obs_point[o];
-                    double Jc_b[2 * kMaxCamDof];
-                    const double* Jc = jcRow(o, Jc_b);
-                    double Jp_b[6];
-                    const double* Jp = jpRow(o, Jp_b);
-                    const double* v = &cgV_[3 * (size_t)p];
+                uint64_t d = camRowOff_[img];
+                for (uint32_t t = P_.cam_obs_ranges[img]; t < P_.cam_obs_ranges[img + 1];
+                     t++, d += 2 * dof + 6) {
+                    double row_b[2 * kMaxCamDof + 6];
+                    const double *Jc, *Jp;
+                    const double* v = &cgV_[3 * (size_t)camObs(t, d, dof, row_b, Jc, Jp)];
                     const double d0 = Jp[0] * v[0] + Jp[1] * v[1] + Jp[2] * v[2];
                     const double d1 = Jp[3] * v[0] + Jp[4] * v[1] + Jp[5] * v[2];
                     for (uint32_t a = 0; a < dof; a++) acc[a] += Jc[a] * d0 + Jc[dof + a] * d1;
@@ -1375,13 +1640,16 @@ private:
                 }
             }
         });
+        prof_.scatter += lapSince(tm);
         if (hasPriors_) priorMatvec();
+        prof_.priorMv += lapSince(tm);
         if (exclusive_) return;
         for (uint32_t i = 0; i < tail_; i++) {
             double s = 0;
             for (int q = 0; q < nt; q++) s += cgSpIntr_[(size_t)q * tail_ + i];
             cgSp_[poseDim_ + i] = s;
         }
+        prof_.scatter += lapSince(tm);
     }
 
     double dot(const std::vector<double>& a, const std::vector<double>& b) {
@@ -1400,6 +1668,7 @@ private:
     }
 
     uint32_t runPCG(uint32_t maxit) {
+        auto t0 = Clock::now();
         cgR_ = g_;
         std::fill(g_.begin(), g_.end(), 0.0);
         cgPrecApply(cgR_, cgZ_);
@@ -1411,7 +1680,9 @@ private:
         double Q = 0;  // the quadratic model at g, for cg_fin's Nash-Sofer test
         bool qstop = false;
         while (!conv && iters < maxit) {
+            auto tg = Clock::now();
             cgGather();
+            prof_.gather += lapSince(tg);
             cgMatvec();
             const double pAp = dot(cgP_, cgSp_);
             if (!(std::isfinite(pAp) && pAp > 0.0)) {  // lost positive-definiteness
@@ -1451,6 +1722,9 @@ private:
             });
         }
         cgConverged_ = conv && (rr <= tol2 || qstop);
+        prof_.pcg += lapSince(t0);
+        prof_.pcgRuns++;
+        prof_.pcgIts += iters;
         return iters;
     }
 
@@ -1459,11 +1733,9 @@ private:
     // ================
 
     void dpAccum() {
-        const int nt = taskCount(nPts_, 1024, nthreads_);
+        const int nt = (int)ptSplit_.size() - 1;
         pool_->run(nt, nthreads_, [&](int t, int) {
-            int64_t lo, hi;
-            taskRange(nPts_, nt, t, lo, hi);
-            uint32_t cols[kMaxCamDof];
+            const uint32_t lo = ptSplit_[t], hi = ptSplit_[t + 1];
             for (int64_t p = lo; p < hi; p++) {
                 double* Bp = &Bp_[3 * (size_t)p];
                 for (uint32_t o = P_.obs_ranges[p]; o < P_.obs_ranges[p + 1]; o++) {
@@ -1472,7 +1744,8 @@ private:
                     const double* Jc = jcRow(o, Jc_b);
                     double Jp_b[6];
                     const double* Jp = jpRow(o, Jp_b);
-                    const uint32_t dof = imgCols(img, cols);
+                    const uint32_t* cols = cols_[img].data();
+                    const uint32_t dof = dof_[img];
                     double d0 = 0, d1 = 0;
                     for (uint32_t a = 0; a < dof; a++) {
                         const double x = g_[cols[a]];
@@ -1529,11 +1802,12 @@ private:
     uint32_t n_ = 0, poseDim_ = 0, tail_ = 0, nImg_ = 0, nPts_ = 0, nObs_ = 0;
     std::vector<uint8_t> dof_, gz_, model_, efree_, emask_;
     std::vector<uint32_t> icol_, ioff_, frame_, eoff_;  // eoff_: into exts, or kNoSlot
+    std::vector<std::array<uint32_t, kMaxCamDof>> cols_;
     bool exclusive_ = true;
 
     std::vector<int32_t> srow_;       // tail column -> shared-row slot, or -1
     std::vector<uint32_t> sharedCol_;
-    uint32_t m_ = 0, nSharedBlk_ = 0;
+    uint32_t m_ = 0, exclusiveEnd_ = 0, nSharedBlk_ = 0;
 
     bool useCG_ = false, haveFallback_ = false, cgConverged_ = false;
     uint32_t cgMaxit_ = 100, cgIters_ = 0;
@@ -1560,23 +1834,77 @@ private:
     std::vector<double> sbuf_, sgbuf_, part_;
     std::vector<double> cgR_, cgZ_, cgP_, cgSp_, cgV_, cgB_, cgM_, cgGIntr_, cgSpIntr_, cgGrp_;
     // Coarse correction: frames per cluster, dimension (0: off), the run-pair
-    // entries by cluster pair, block rows per task, and each frame's first image.
+    // entries by cluster pair (as run indices), block rows per task, each
+    // frame's first image, each run's first observation and its G.
     uint32_t tcK_ = 0, tcN_ = 0;
     uint64_t tcEntries_ = 0;
-    std::vector<uint32_t> tcEnt_, tcKey_, tcSplit_, frameImg_;
+    std::vector<uint32_t> tcEnt_, tcKey_, tcSplit_, frameImg_, tcRun_;
     std::vector<double> tcP_, tcY_, tcDiag_;
+    std::unique_ptr<double[]> tcG_;  // null when over budget: runG() per entry
     DenseSpd tcA_;
     bool tcUse_ = false, tcBuild_ = false, tcHave_ = false, tcOff_ = false;
     int tcAge_ = 0;
     double tcLambda_ = 0, lastCg_ = 0;
     static constexpr uint32_t kTcMaxDim = 4096;
     static constexpr double kTcMinIters = 12;
-    std::vector<uint32_t> asmSplit_, cgSplit_;
+    std::vector<uint32_t> asmSplit_, cgSplit_, ptSplit_;
     sfm::PriorAssembler prior_;
     bool hasPriors_ = false;
     bool absCentres_ = false;
     DenseSpd S_;
-    struct { double jac = 0, prep = 0, schur = 0, lin = 0, back = 0, cost = 0; } prof_;
+    struct {
+        double jac = 0, prep = 0, schur = 0, lin = 0, back = 0, cost = 0;
+        double pcg = 0, gather = 0, bmul = 0, scatter = 0, priorMv = 0, prec = 0, coarse = 0;
+        double dprior = 0, dfactor = 0, dtri = 0, fallback = 0;
+        uint32_t pcgRuns = 0, pcgIts = 0, dsolves = 0;
+        double jbackup = 0, jpass = 0, jtaskMax = 0, jtaskSum = 0, jprior = 0;
+        double szero = 0, spair = 0, staskMax = 0, staskSum = 0, sfold = 0;
+        double cdiag = 0, cprior = 0, cpfac = 0, cbasis = 0, casm = 0, cfac = 0;
+        uint32_t passes = 0, jtasks = 0, asms = 0, stasks = 0, cbuilds = 0;
+        uint64_t pairs = 0, centries = 0;
+    } prof_;
+    using Clock = std::chrono::steady_clock;
+    static double lapSince(Clock::time_point& t) {
+        const auto now = Clock::now();
+        const double dt = std::chrono::duration<double>(now - t).count();
+        t = now;
+        return dt;
+    }
+    std::vector<double> taskSec_;  // per-task seconds of the last parallel region timed
+    std::vector<uint64_t> taskPairs_;
+    void addTaskTimes(double& maxSum, double& sum, uint32_t& count) const {
+        double mx = 0;
+        for (double s : taskSec_) mx = std::max(mx, s), sum += s;
+        maxSum += mx;
+        count += (uint32_t)taskSec_.size();
+    }
+    std::vector<AxisTable> frameRot_, memberRot_;  // rebuilt by every jacobianPass()
+    std::unique_ptr<double[]> camRows_;  // the pass's rows in camera order (camRows32_ when jac32_)
+    std::unique_ptr<float[]> camRows32_;
+    std::vector<uint64_t> camRowOff_;  // per image, where its rows start
+    std::vector<uint32_t> camPoint_;   // obs_point in cam_obs order
+    std::vector<uint32_t> camPos_;     // each observation's index in cam_obs
+    bool camCache_ = false;            // the rows fit the budget
+    bool camCached() const { return camRows_ || camRows32_; }
+    // cam_obs[t]'s point and rows, at d in the copy, else in place (as dense
+    // reads them). buf holds 2 * kMaxCamDof + 6.
+    uint32_t camObs(uint32_t t, uint64_t d, uint32_t dof, double* buf, const double*& Jc,
+                    const double*& Jp) const {
+        if (!camCached()) {
+            const uint32_t o = P_.cam_obs[t];
+            Jc = jcRow(o, buf);
+            Jp = jpRow(o, buf + 2 * kMaxCamDof);
+            return P_.obs_point[o];
+        }
+        if (camRows_) {
+            Jc = &camRows_[d];
+        } else {
+            for (uint32_t k = 0; k < 2 * dof + 6; k++) buf[k] = camRows32_[d + k];
+            Jc = buf;
+        }
+        Jp = Jc + 2 * dof;
+        return camPoint_[t];
+    }
 };
 
 }  // namespace bacpu

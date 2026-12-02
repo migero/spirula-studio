@@ -277,6 +277,7 @@ void lens_arc(const Pano360View& view, double ex, double ey, double ix, double i
 void border_path(const Pano360View& view, const double rot[9], int w, int h,
                  double ex, double ey, double ix, double iy,
                  const std::vector<GoProVec3>& remainder, std::vector<double>& edges) {
+    (void)rot;
     if (view.proj == Pano360Projection::Fisheye) {
         lens_arc(view, ex, ey, ix, iy, remainder, edges);
         return;
