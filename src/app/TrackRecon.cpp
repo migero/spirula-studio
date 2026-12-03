@@ -262,17 +262,17 @@ bool build_slam_reconstruction(const std::string& images_dir, const std::string&
             for (size_t k = 0; k < views; k++) m.cameras[cameras[k].id] = cameras[k];
             uint32_t image_id = 1;
             uint64_t point_id = 1;
+            std::set<int64_t> posed;
             for (const sfm::slam::TrackedFrame& fr : tr.frames) {
                 if (fr.chunk != (int)c) continue;
+                if (fr.status != sfm::slam::FrameStatus::Tracked) continue;
+                posed.insert(fr.index);
                 char stem[16];
                 std::snprintf(stem, sizeof stem, "%05lld", (long long)fr.index);
                 for (size_t k = 0; k < views; k++) {
                     const ViewFolder& fo = folders[k];
                     const auto found = std::lower_bound(fo.stems.begin(), fo.stems.end(), stem);
-                    if (found == fo.stems.end() || *found != stem) {
-                        skipped++;
-                        continue;
-                    }
+                    if (found == fo.stems.end() || *found != stem) continue;
                     sfm::Image im;
                     im.id = image_id++;
                     im.camera_id = cameras[k].id;
@@ -290,6 +290,11 @@ bool build_slam_reconstruction(const std::string& images_dir, const std::string&
                     m.images[im.id] = im;
                 }
             }
+            for (const ViewFolder& fo : folders)
+                for (const std::string& stem : fo.stems) {
+                    const int64_t index = std::atoll(stem.c_str());
+                    if (!posed.count(index)) skipped++;
+                }
             if (c < chunk_points.size()) {
                 sfm::Point3D p;
                 p.rgb[0] = p.rgb[1] = p.rgb[2] = 150;

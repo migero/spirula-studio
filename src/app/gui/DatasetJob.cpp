@@ -285,11 +285,14 @@ void GuiApp::poll_dataset_finish_command() {
 
 void GuiApp::advance_dataset_training() {
     if (!_dataset_training.pending || dataset_busy()) return;
-    _dataset_training.pending = false;
     const bool builtin = _dataset_run_builtin;
     const bool done = builtin ? _sfm.state() == SfmRunner::State::Done
                               : _colmap.state() == ColmapRunner::State::Done;
+    // The pending flag stays until the launch is real: the stage header says
+    // Done a moment before the runner's own state does, and a frame in between
+    // would otherwise drop the training silently.
     if (!done || _batch_active || native_work_busy()) return;
+    _dataset_training.pending = false;
 
     TrainPreset& preset = _dataset_training.preset;
     TrainConfig& cfg = preset.cfg;
