@@ -274,21 +274,23 @@ bool decode_lockstep_ffmpeg(const FrameExtractJob& o, const FrameExtractSinks& s
     const std::vector<FrameRun> runs = plan_runs(clock);
     std::string select;
     // A per-video start offset skips the file's own opening seconds, so the
-    // clock's arithmetic must not count them: gate `n` at the start frame.
+    // clock's arithmetic must not count them: gate `n` at the start frame,
+    // multiplied in. `select` takes one expression; a comma is a separator.
     const std::string start =
         o.start_frame > span.first
-            ? ("gte(n," + std::to_string(o.start_frame) + "),")
+            ? ("gte(n," + std::to_string(o.start_frame) + ")*")
             : "";
     if (plan.empty()) {
         // `n` restarts at the clip; the clock counts from the file's start.
-        char b[128];
+        char b[160];
         const long long at = (long long)span.first;
         if (keep == 0)
-            std::snprintf(b, sizeof b, "select='%snot(mod(n+%lld,%d))'", start.c_str(),
-                          at, o.skip);
+            std::snprintf(b, sizeof b, "select='%sgte(n,%lld)*not(mod(n+%lld,%d))'",
+                          start.c_str(), (long long)o.start_frame, at, o.skip);
         else
-            std::snprintf(b, sizeof b, "select='%slt(mod(n+%lld,%d),%d)'",
-                          start.c_str(), at + keep, o.skip, keep);
+            std::snprintf(b, sizeof b, "select='%sif(gte(n,%lld),lt(mod(n+%lld,%d),%d),0)'",
+                          start.c_str(), (long long)o.start_frame, at + keep,
+                          o.skip, keep);
         select = b;
     } else if (!runs.empty()) {
         select = "select='" + start + select_expr(runs, span.first) + "'";
