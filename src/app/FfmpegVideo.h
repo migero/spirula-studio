@@ -66,6 +66,7 @@ private:
     size_t _at = 0, _end = 0;
     FfmpegFrameFormat _format = FfmpegFrameFormat::Rgb8;
     std::string _last_line;   // of its stderr: what a failure says
+    std::string _argv_line;   // the whole command, for a failure's error
 };
 
 }  // namespace app

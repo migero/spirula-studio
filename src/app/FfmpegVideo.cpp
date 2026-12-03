@@ -98,6 +98,8 @@ bool FfmpegFrames::open(std::vector<std::string> argv, FfmpegFrameFormat format,
     _at = _end = 0;
     _buf.resize(1 << 16);
     _last_line.clear();
+    for (size_t k = 0; k < argv.size(); k++)
+        _argv_line += (k ? " " : "$ ") + argv[k];
     const bool gray = _format == FfmpegFrameFormat::Gray8;
     const char* pixel_format = gray ? "gray" : sample_bytes() == 2 ? "rgb48be" : "rgb24";
     argv.insert(argv.end(), {"-f", "image2pipe", "-c:v", gray ? "pgm" : "ppm",
@@ -150,8 +152,9 @@ bool FfmpegFrames::finish(std::string& error) {
     const int rc = _proc->finish();
     _proc.reset();
     if (rc == 0) return true;
-    error = rc == gui::kSpawnFailed ? "ffmpeg could not be started"
-                                    : "ffmpeg failed: " + _last_line;
+    error = rc == gui::kSpawnFailed
+                ? "ffmpeg could not be started"
+                : "ffmpeg failed: " + _last_line + " (" + _argv_line + " -f image2pipe ...)";
     return false;
 }
 
