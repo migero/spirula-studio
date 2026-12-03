@@ -3139,6 +3139,53 @@ SS_MSG(track_overlap_help,
     RU("Доля вида, общая у каждого оставленного кадра со следующим. Выше — больше кадров: надёжнее, но медленнее и объёмнее. Обычно подходит 0.8."),
     TR("Tutulan her karenin bir sonrakiyle paylaştığı görünüm oranı. Yükseldikçe daha çok kare tutulur: daha sağlam, daha yavaş ve büyük. Çoğu yürüyüş için 0.8 uygundur."));
 
+SS_MSG(slam_recon,
+    EN("Reconstruction from SLAM alone"),
+    JA("SLAMだけで再構成"),
+    ZH_HANS("仅用 SLAM 重建"),
+    ZH_HANT("僅用 SLAM 重建"),
+    KO("SLAM만으로 재구성"),
+    DE("Rekonstruktion nur aus SLAM"),
+    FR("Reconstruction depuis le SLAM seul"),
+    ES("Reconstrucción solo con SLAM"),
+    PT("Reconstrução apenas com SLAM"),
+    IT("Ricostruzione solo da SLAM"),
+    NL("Reconstructie alleen uit SLAM"),
+    RU("Реконструкция только по SLAM"),
+    TR("Yalnızca SLAM ile yeniden yapılandırma"));
+
+SS_MSG(slam_recon_help,
+    EN("Skips extraction, matching and mapping: the reconstruction is the "
+       "tracker's poses and sparse points, written to the sparse model. 360 "
+       "output is forced to fisheye."),
+    JA("特徴抽出・マッチング・マッピングを省きます。再構成は追跡器のカメラ姿勢と疎な点となり、疎なモデルに直接書き込まれます。360 出力は魚眼に固定されます。"),
+    ZH_HANS("跳过特征提取、匹配和建图：重建结果就是跟踪器的相机位姿和稀疏点，直接写入稀疏模型。360 输出强制为鱼眼。"),
+    ZH_HANT("跳過特徵提取、匹配和建圖：重建結果就是追蹤器的相機位姿和稀疏點，直接寫入稀疏模型。360 輸出強制為魚眼。"),
+    KO("특징 추출, 매칭, 매핑을 건너뜁니다. 재구성은 추적기의 카메라 자세와 희소 점이며 희소 모델에 바로 기록됩니다. 360 출력은 어안으로 고정됩니다."),
+    DE("Überspringt Extraktion, Matching und Mapping: die Rekonstruktion sind Posen und spärliche Punkte des Trackers, ins Modell geschrieben. 360-Ausgabe wird Fisheye."),
+    FR("Ignore extraction, appariement et mappage : la reconstruction est faite des poses et points du suiveur, écrites dans le modèle éparse. Sortie 360 en fisheye."),
+    ES("Omite extracción, emparejamiento y mapeo: la reconstrucción son las poses y puntos dispersos del rastreador, escritos en el modelo disperso. La salida 360 se fuerza a ojo de pez."),
+    PT("Salta extração, correspondência e mapeamento: a reconstrução são as poses e pontos esparsos do rastreio, escritos no modelo esparso. A saída 360 fica fixada em olho de peixe."),
+    IT("Salta estrazione, abbinamento e mappatura: la ricostruzione sono pose e punti sparsi del tracker, scritti nel modello sparso. L'uscita 360 è forzata a fisheye."),
+    NL("Slaat extractie, matching en mapping over: de reconstructie zijn de houdingen en schaarse punten van het volgen, in het schaarse model geschreven. 360-uitvoer wordt fisheye."),
+    RU("Пропускает извлечение признаков, сопоставление и карту: реконструкция — это позы и разреженные точки трекера, записанные в модель. Выход 360 — рыбий глаз."),
+    TR("Çıkarma, eşleştirme ve haritalamayı atlar: yeniden yapılandırma, izleyicinin duruşları ve seyrek noktaları olup modele yazılır. 360 çıktısı balık gözü olur."));
+
+SS_MSG(slam_recon_colmap,
+    EN("Needs the built-in engine."),
+    JA("組み込みエンジンが必要です。"),
+    ZH_HANS("需要内置引擎。"),
+    ZH_HANT("需要內建引擎。"),
+    KO("내장 엔진이 필요합니다."),
+    DE("Erfordert die eingebaute Engine."),
+    FR("Nécessite le moteur intégré."),
+    ES("Requiere el motor integrado."),
+    PT("Requer o motor integrado."),
+    IT("Richiede il motore integrato."),
+    NL("Vereist de ingebouwde engine."),
+    RU("Требуется встроенный движок."),
+    TR("Yerleşik motor gerekir."));
+
 SS_MSG(adaptive_range,
     EN("Spread"),
     JA("振れ幅"),

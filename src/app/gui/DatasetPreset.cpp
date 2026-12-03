@@ -52,6 +52,7 @@ namespace {
     X("adaptive_range",             sfm.prep.adaptive_range)                  \
     X("track_camera",               sfm.prep.track_camera)                    \
     X("track_overlap",              sfm.prep.track_overlap)                   \
+    X("slam_recon",                 sfm.prep.slam_recon)                      \
     X("gps_spacing",                sfm.prep.gps_spacing)                     \
     X("gps_spacing_m",              sfm.prep.gps_spacing_m)                   \
     X("sharp_window",               sfm.prep.sharp_window)                    \

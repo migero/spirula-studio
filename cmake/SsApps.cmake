@@ -157,7 +157,8 @@ if(SS_BUILD_SFM)
     # nothing with the training engine.
     list(APPEND SS_TOOL_SOURCES
          ${SS_SRC}/app/cli/sfm_main.cpp
-         ${SS_SRC}/app/cli/sfm_ba.cpp)
+         ${SS_SRC}/app/cli/sfm_ba.cpp
+         ${SS_SRC}/app/TrackRecon.cpp)
     list(APPEND SS_TOOL_DEFS SS_TOOL_SFM=1)
     list(APPEND SS_TOOL_LIBS ss_sfm)
 endif()
@@ -665,6 +666,18 @@ ss_configure_app(lidar_align_test)
 add_executable(system_recorder_test
     ${SS_SRC}/app/tests/system_recorder_test.cpp)
 ss_configure_app(system_recorder_test)
+
+# A reconstruction built from a SLAM track alone, read back through the
+# trainer's COLMAP readers. Needs the sfm library for writeModels.
+if(SS_BUILD_SFM)
+    add_executable(track_recon_test
+        ${SS_SRC}/app/tests/track_recon_test.cpp
+        ${SS_SRC}/app/TrackRecon.cpp)
+    ss_configure_app(track_recon_test)
+    target_link_libraries(track_recon_test PRIVATE ss_sfm)
+    add_test(NAME track_recon_test COMMAND track_recon_test)
+    set_tests_properties(track_recon_test PROPERTIES LABELS "cpu;headless" TIMEOUT 120)
+endif()
 
 # The stencil shapes, spelling and fill, with no GUI: FrameMask.cpp is compiled
 # into the CLI too, so this must link without imgui.

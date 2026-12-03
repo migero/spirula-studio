@@ -16,6 +16,7 @@
 #include "i18n/catalog/Log.h"
 
 #include "app/AppPaths.h"
+#include "app/TrackRecon.h"
 #include "app/gui/Subprocess.h"
 #include "core/RelativePath.h"
 #ifdef SS_TOOL_SFM
@@ -1021,127 +1022,148 @@ void SfmRunner::run(SfmJob job) {
         if (!scanner_only) say(Step::Model);
         const bool reuse_model = scanner_only || !makes(plan[Step::Model].act);
         if (!reuse_model) {
-            std::vector<std::string> now = recon_args(job, prep);
-            now.insert(now.end(), lidar.sfm_args.begin(), lidar.sfm_args.end());
             record.begin(Step::Model, planned.model);
-            set_stage(Stage::Features, lmsg::stage_reconstructing_features.get());
-            // What features/ and matches.bin are still worth is the run's own
-            // decision, per stage and per file (sfm/core/Resume.h). The
-            // snapshots are not: they describe the run that wrote them.
-            remove_tree(ws / ".progress");
-            // From here the intermediates are this run's, however it ends: a
-            // cancelled run leaves the same ones a finished one does, and the
-            // screen goes on reading both until it is done with them.
-            {
-                std::lock_guard<std::mutex> lk(_mu);
-                _sweep_dir = job.keep_intermediate ? "" : ws.string();
-            }
-            // What the run is asked for, the same list either way.
-            std::vector<std::string> settings = {
-                prep.image_dir, "-o", ws.string(),
-                "--progress-dir", (ws / ".progress").string(),
-            };
-            for (size_t k = 0; k < now.size(); k++) {
-                settings.push_back(now[k]);
-                if (now[k] != "--manifest" || k + 1 >= now.size()) continue;
-                // Dotted and prefixed: the workspace is the user's, and a
-                // plain manifest.yaml there could be theirs.
-                const fs::path mf = ws / ".spirula_manifest.yaml";
-                std::ofstream(mf, std::ios::binary | std::ios::trunc) << now[++k];
-                settings.push_back(mf.string());
-            }
-            // What the user kept or asked again of `spirula sfm`'s own stages;
-            // the rest it decides by its signatures, as the plan predicted.
-            for (const auto& [part, flag] : {std::pair{ModelPart::Features, "--reuse-features"},
-                                             std::pair{ModelPart::Matching, "--reuse-matches"}}) {
-                const StepPlan& sp = plan[part];
-                if (sp.act == Act::Keep) settings.insert(settings.end(), {flag, "keep"});
-                else if (sp.act == Act::Redo && sp.why == Why::Requested)
-                    settings.insert(settings.end(), {flag, "redo"});
-            }
-            // Explicit for both in-process and self-child runs.
-            if (!job.device_selector.empty()) {
-                settings.push_back("--device");
-                settings.push_back(job.device_selector);
-            }
-
-            // What to advise on failure depends on which stage lost the
-            // device: a CPU bundle adjustment is no answer to one lost while
-            // matching.
-            bool mapping = false, gpu_failure = false;
-            auto note_line = [&](const std::string& l) {
-                mapping = mapping || _prog.current() == Stage::Mapping;
-                if (mapping && child_line_is_gpu_failure(l)) gpu_failure = true;
-            };
-            // Reaching matching ended the extraction and reaching mapping wrote
-            // the matches: what the next plan may reuse if this run is cut short.
-            auto note_stages = [&] {
-                if (_prog.stage(Stage::Matching).status != StageStatus::Pending)
-                    record.note(Step::Model, kMadeFeatures);
-                if (_prog.stage(Stage::Mapping).status != StageStatus::Pending)
-                    record.note(Step::Model, kMadeMatches);
-            };
-            int rc = 0;
-            if (job.subprocess) {
-                std::vector<std::string> argv = {
-                    // The child is this same executable, so it has the same
-                    // thirteen languages -- tell it which one, or its output
-                    // lands in the log in whatever the machine's locale is.
-                    app::exe_path(), "--lang",
-                    spirula::i18n::code(spirula::i18n::current()), "sfm", "auto",
-                };
-                argv.insert(argv.end(), settings.begin(), settings.end());
-                std::string cmd;
-                for (const auto& a : argv) cmd += (cmd.empty() ? "$ " : " ") + a;
-                log(cmd);
-                const ChildFile inherited{sfm::resume::kInheritedLockEnv, workspace_lock->native_handle()};
-                rc = run_process(argv, "", [&](const std::string& l) {
-                    log(l, !child_line_is_notable(l));
-                    note_line(l);
-                }, _cancel, [this] { poll_status(); }, &inherited);
-                // The last snapshot the child wrote, which is the one carrying
-                // its verdict; the loop above may have missed it between lines.
-                _status_mtime = 0;
-                poll_status();
-                note_stages();
-                if (rc == kSpawnFailed)
-                    return fail(fmt(lmsg::err_spawn_recon, {argv[0]}));
+            if (job.prep.slam_recon) {
+                // Track-only: the poses are the tracker's, so features,
+                // matching and mapping are skipped (app/TrackRecon.h). The
+                // last capture's track is the one used, as `--track` is.
+                set_stage(Stage::Features, lmsg::stage_reconstructing_features.get());
+                remove_tree(ws / ".progress");
+                std::string track_path;
+                for (const PrepCapture& pc : prep.captures) {
+                    std::error_code ec;
+                    const std::string candidate = track_file(ws.string(), pc.subdir);
+                    if (fs::exists(candidate, ec)) track_path = candidate;
+                }
+                if (track_path.empty())
+                    return fail("the frames step wrote no camera track to build the model from");
+                std::string err;
+                if (!app::build_slam_reconstruction(prep.image_dir, track_path,
+                                                    (ws / "sparse").string(),
+                                                    [&](const std::string& l) { log(l); }, err))
+                    return fail(err);
             } else {
-                const InProcessResult r = run_sfm_in_process(
-                    settings,
-                    [&](const std::string& l) {
+                std::vector<std::string> now = recon_args(job, prep);
+                now.insert(now.end(), lidar.sfm_args.begin(), lidar.sfm_args.end());
+                set_stage(Stage::Features, lmsg::stage_reconstructing_features.get());
+                // What features/ and matches.bin are still worth is the run's own
+                // decision, per stage and per file (sfm/core/Resume.h). The
+                // snapshots are not: they describe the run that wrote them.
+                remove_tree(ws / ".progress");
+                // From here the intermediates are this run's, however it ends: a
+                // cancelled run leaves the same ones a finished one does, and the
+                // screen goes on reading both until it is done with them.
+                {
+                    std::lock_guard<std::mutex> lk(_mu);
+                    _sweep_dir = job.keep_intermediate ? "" : ws.string();
+                }
+                // What the run is asked for, the same list either way.
+                std::vector<std::string> settings = {
+                    prep.image_dir, "-o", ws.string(),
+                    "--progress-dir", (ws / ".progress").string(),
+                };
+                for (size_t k = 0; k < now.size(); k++) {
+                    settings.push_back(now[k]);
+                    if (now[k] != "--manifest" || k + 1 >= now.size()) continue;
+                    // Dotted and prefixed: the workspace is the user's, and a
+                    // plain manifest.yaml there could be theirs.
+                    const fs::path mf = ws / ".spirula_manifest.yaml";
+                    std::ofstream(mf, std::ios::binary | std::ios::trunc) << now[++k];
+                    settings.push_back(mf.string());
+                }
+                // What the user kept or asked again of `spirula sfm`'s own stages;
+                // the rest it decides by its signatures, as the plan predicted.
+                for (const auto& [part, flag] : {std::pair{ModelPart::Features, "--reuse-features"},
+                                                 std::pair{ModelPart::Matching, "--reuse-matches"}}) {
+                    const StepPlan& sp = plan[part];
+                    if (sp.act == Act::Keep) settings.insert(settings.end(), {flag, "keep"});
+                    else if (sp.act == Act::Redo && sp.why == Why::Requested)
+                        settings.insert(settings.end(), {flag, "redo"});
+                }
+                // Explicit for both in-process and self-child runs.
+                if (!job.device_selector.empty()) {
+                    settings.push_back("--device");
+                    settings.push_back(job.device_selector);
+                }
+
+                // What to advise on failure depends on which stage lost the
+                // device: a CPU bundle adjustment is no answer to one lost while
+                // matching.
+                bool mapping = false, gpu_failure = false;
+                auto note_line = [&](const std::string& l) {
+                    mapping = mapping || _prog.current() == Stage::Mapping;
+                    if (mapping && child_line_is_gpu_failure(l)) gpu_failure = true;
+                };
+                // Reaching matching ended the extraction and reaching mapping wrote
+                // the matches: what the next plan may reuse if this run is cut short.
+                auto note_stages = [&] {
+                    if (_prog.stage(Stage::Matching).status != StageStatus::Pending)
+                        record.note(Step::Model, kMadeFeatures);
+                    if (_prog.stage(Stage::Mapping).status != StageStatus::Pending)
+                        record.note(Step::Model, kMadeMatches);
+                };
+                int rc = 0;
+                if (job.subprocess) {
+                    std::vector<std::string> argv = {
+                        // The child is this same executable, so it has the same
+                        // thirteen languages -- tell it which one, or its output
+                        // lands in the log in whatever the machine's locale is.
+                        app::exe_path(), "--lang",
+                        spirula::i18n::code(spirula::i18n::current()), "sfm", "auto",
+                    };
+                    argv.insert(argv.end(), settings.begin(), settings.end());
+                    std::string cmd;
+                    for (const auto& a : argv) cmd += (cmd.empty() ? "$ " : " ") + a;
+                    log(cmd);
+                    const ChildFile inherited{sfm::resume::kInheritedLockEnv, workspace_lock->native_handle()};
+                    rc = run_process(argv, "", [&](const std::string& l) {
                         log(l, !child_line_is_notable(l));
                         note_line(l);
-                    },
-                    [this](const RunStatus& st) { apply_status(st); }, _cancel, *workspace_lock);
-                note_stages();
-                rc = r.exit_code;
-                if (r.cancelled) rc = kCancelled;
-                if (!r.error.empty()) return fail(r.error);
-            }
-            if (rc == kCancelled || _cancel.load())
-                return fail(lmsg::err_cancelled.get());
-            // Neither 3 (under half the images registered, or a high
-            // reprojection error) nor 4 (no metric frame) is a failure here:
-            // the model still trains, and it cost an hour (src/sfm/README.md).
-            if (rc == 3 || rc == 4) {
-                // status.bin reports both facts; the exit code can carry only
-                // one of them, and 3 wins when a run is partial AND unscaled.
-                if (!_have_status) {
-                    _partial = rc == 3;
-                    _not_metric = rc == 4;
+                    }, _cancel, [this] { poll_status(); }, &inherited);
+                    // The last snapshot the child wrote, which is the one carrying
+                    // its verdict; the loop above may have missed it between lines.
+                    _status_mtime = 0;
+                    poll_status();
+                    note_stages();
+                    if (rc == kSpawnFailed)
+                        return fail(fmt(lmsg::err_spawn_recon, {argv[0]}));
+                } else {
+                    const InProcessResult r = run_sfm_in_process(
+                        settings,
+                        [&](const std::string& l) {
+                            log(l, !child_line_is_notable(l));
+                            note_line(l);
+                        },
+                        [this](const RunStatus& st) { apply_status(st); }, _cancel, *workspace_lock);
+                    note_stages();
+                    rc = r.exit_code;
+                    if (r.cancelled) rc = kCancelled;
+                    if (!r.error.empty()) return fail(r.error);
                 }
-                if (_partial) log(lmsg::sfm_partial.get());
-                if (_not_metric) log(lmsg::sfm_not_metric.get());
-            } else if (rc != 0 && scanner_stands_in) {
-                log(spirula::i18n::msg::lidar::sfm_failed_scanner_poses.get(), false);
-                // Whatever sparse/ holds is an earlier run's, not this one's.
-                job.lidar.scanner_poses_only = true;
-            } else if (rc != 0) {
-                return fail(gpu_failure
-                                ? fmt(lmsg::err_recon_gpu,
-                                      {spirula::i18n::msg::dataset::sfm_ba_cpu.get()})
-                                : lmsg::err_recon_failed.get());
+                if (rc == kCancelled || _cancel.load())
+                    return fail(lmsg::err_cancelled.get());
+                // Neither 3 (under half the images registered, or a high
+                // reprojection error) nor 4 (no metric frame) is a failure here:
+                // the model still trains, and it cost an hour (src/sfm/README.md).
+                if (rc == 3 || rc == 4) {
+                    // status.bin reports both facts; the exit code can carry only
+                    // one of them, and 3 wins when a run is partial AND unscaled.
+                    if (!_have_status) {
+                        _partial = rc == 3;
+                        _not_metric = rc == 4;
+                    }
+                    if (_partial) log(lmsg::sfm_partial.get());
+                    if (_not_metric) log(lmsg::sfm_not_metric.get());
+                } else if (rc != 0 && scanner_stands_in) {
+                    log(spirula::i18n::msg::lidar::sfm_failed_scanner_poses.get(), false);
+                    // Whatever sparse/ holds is an earlier run's, not this one's.
+                    job.lidar.scanner_poses_only = true;
+                } else if (rc != 0) {
+                    return fail(gpu_failure
+                                    ? fmt(lmsg::err_recon_gpu,
+                                          {spirula::i18n::msg::dataset::sfm_ba_cpu.get()})
+                                    : lmsg::err_recon_failed.get());
+                }
             }
         }
 

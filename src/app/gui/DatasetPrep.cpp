@@ -1781,6 +1781,19 @@ bool DatasetPrep::run(const PrepJob& job_in, PrepResult& out, std::string& error
                       const RefreshFn& refresh_masks, const DoneFn& done,
                       const RefreshFn& review_frames) {
     PrepJob job = job_in;
+    // From SLAM alone the frames are the tracker's own views of the raw
+    // circular lens, so a 360 capture is unwrapped as fisheye and nothing else.
+    if (job.track_camera && job.slam_recon)
+        for (const PrepInput& in : job.inputs)
+            if (in.pano360.valid()) {
+                if (job.pano.mode != app::Pano360Mode::Fisheye) {
+                    job.pano.mode = app::Pano360Mode::Fisheye;
+                    log("Reconstruction from SLAM alone: 360 unwrap forced to "
+                        "fisheye.",
+                        /*detail=*/false);
+                }
+                break;
+            }
 #ifdef SS_BUILD_SAM
     // Hand the GPU back on any exit: a ~2 GB SAM 3 pool would outlive the run.
     // Safe: stop_inference_users() freed every other Session before launch --

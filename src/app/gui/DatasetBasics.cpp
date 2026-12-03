@@ -252,6 +252,22 @@ void GuiApp::draw_dataset_basics() {
             ui::SliderFloat(dmsg::track_overlap, &_sfm_job.prep.track_overlap, 0.5f, 0.95f,
                             "%.2f");
             ui::help_on_hover(dmsg::track_overlap_help);
+            // COLMAP has no map to start the poses from; the feature pass is
+            // what feeds it, so the shortcut is the built-in engine's alone.
+            const bool colmap_engine = effective_engine() != Engine::BuiltIn;
+            // SLAM tracked the raw circular lens, so its own reconstruction
+            // only fits the fisheye unwrap; hold that while the option is on.
+            if (_sfm_job.prep.slam_recon && any_pano360(_sources) &&
+                _sfm_job.prep.pano.mode != app::Pano360Mode::Fisheye) {
+                _sfm_job.prep.pano.mode = app::Pano360Mode::Fisheye;
+                reset_pano_size(_sources, _sfm_job.prep.pano);
+                apply_pano_lens(_sources, _sfm_job, _colmap_job);
+            }
+            ImGui::BeginDisabled(colmap_engine);
+            ui::Checkbox(dmsg::slam_recon, &_sfm_job.prep.slam_recon);
+            ImGui::EndDisabled();
+            if (colmap_engine) ui::help_on_hover_disabled(dmsg::slam_recon_colmap);
+            else ui::help_on_hover(dmsg::slam_recon_help);
             if (_sfm_job.prep.skip_blurry) ui::TextDisabledWrapped(dmsg::track_blur_note);
             ImGui::Unindent();
         }

@@ -504,6 +504,7 @@ bool apply_legacy_frames(const std::vector<std::string>& a, const PrepJob& now,
         else if (flag == "--range") j.adaptive_range = to_float(v);
         else if (flag == "--track") j.track_camera = v == "1";
         else if (flag == "--overlap") j.track_overlap = to_float(v);
+        else if (flag == "--slam-recon") j.slam_recon = v == "1";
         else if (flag == "--sharp") j.sharp_window = (int)to_float(v);
         else if (flag == "--sync") j.sync_tracks = v == "1";
         else if (flag == "--max-frames")
@@ -785,6 +786,7 @@ StepFields frames_fields(const PrepJob& job) {
         if (job.track_camera) {
             add(f, "track_camera", "", "on");
             add(f, "track_overlap", "", num(job.track_overlap));
+            if (job.slam_recon) add(f, "slam_recon", "", "on");
         } else {
             add(f, "adaptive_fps", "", onoff(job.adaptive_fps));
             if (job.adaptive_fps) add(f, "adaptive_range", "", num(job.adaptive_range));

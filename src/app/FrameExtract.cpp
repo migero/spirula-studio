@@ -12,6 +12,7 @@
 #include "app/GreyQueue.h"
 #ifdef SS_TOOL_SFM
 #include "app/FrameTrack.h"
+#include "app/TrackRecon.h"
 #endif
 #include "app/WriterPool.h"
 #include "app/gui/Subprocess.h"
@@ -429,6 +430,9 @@ bool plan_from_track(FrameExtractJob& job, bool keep_given, const FrameExtractSi
     fs::create_directories(fs::path(file).parent_path(), ec);
     if (!sfm::slam::writeTrajectory(file, tr))
         log_line(sinks, spirula::i18n::format(lmsg::track_unwritable, {file}));
+    // The tracker's map goes with the track: a model built from the track
+    // alone takes its 3D seed from here (app/TrackRecon.h).
+    app::write_track_points_ply(file + ".points.ply", tr, scan.points);
     stats.planned = (int64_t)plan.size();
     if (sinks.tracking) sinks.tracking->setPlan(plan, true);
     report_plan(sinks, plan, scan.frames, fps, /*tracked=*/true);

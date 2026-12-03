@@ -320,6 +320,9 @@ struct PrepJob {
     // in <workspace>/tracks/ for the reconstruction to start from.
     bool  track_camera = false;
     float track_overlap = 0.8f;
+    // Reconstruction from the track alone (app/TrackRecon): the tracker's own
+    // poses and sparse points become the model, with no further steps.
+    bool  slam_recon = false;
     // Space kept frames by GPS distance instead of time (FrameGps).
     bool  gps_spacing = false;
     float gps_spacing_m = 5.0f;

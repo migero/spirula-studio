@@ -139,6 +139,7 @@ void GuiApp::sync_dataset_jobs() {
     prep.adaptive_range = _sfm_job.prep.adaptive_range;
     prep.track_camera = _sfm_job.prep.track_camera;
     prep.track_overlap = _sfm_job.prep.track_overlap;
+    prep.slam_recon = _sfm_job.prep.slam_recon;
     prep.gps_spacing = _sfm_job.prep.gps_spacing;
     prep.gps_spacing_m = _sfm_job.prep.gps_spacing_m;
     prep.gopro_tracking = _sfm_job.prep.gopro_tracking;
